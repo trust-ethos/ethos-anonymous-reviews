@@ -18,12 +18,23 @@ const ZERO = "0x" + "00".repeat(20);
 /** Everyone who posts reviews that did not come through the app. */
 export const STRANGER = "0x" + "cd".repeat(20);
 
+/** Metadata exactly as the app writes it (buildMetadata, utils/blockchain.ts). */
+export const APP_METADATA = JSON.stringify({
+  description:
+    "_This review was left anonymously by a **reputable+** Ethos user via anon.ethos.network_\n\nx",
+  source: "anon.ethos.network",
+});
+
 export interface FakeChain {
   head: { number: number; timestamp: number };
   /** Reviews 1..newestId exist; reviews(id) is empty for any other id. */
   newestId: bigint;
   /** The reviews posted through anon.ethos.network, and by which wallet. */
   anon: Map<bigint, string>;
+  /** Other reviews, with whatever author and metadata a test gives them. */
+  posts?: Map<bigint, { author: string; metadata: string }>;
+  /** What the node says when it fails a call ("header not found" if unset). */
+  failWords?: string;
   /** The nonce the node answers for any address. */
   nonce: number;
   /** How many eth_calls have been answered or refused. */
@@ -36,8 +47,11 @@ export interface FakeChain {
 export function createdAt(chain: FakeChain, id: bigint): number {
   const back = chain.newestId - id;
   // Far enough back they all share one time, so it stays after 1970.
-  return chain.head.timestamp - 3600 - Number(back < 1_000_000n ? back : 1_000_000n) * 60;
+  return chain.head.timestamp - 3600 -
+    Number(back < 1_000_000n ? back : 1_000_000n) * 60;
 }
+
+let plain: string | undefined;
 
 async function ethCall(
   chain: FakeChain,
@@ -66,19 +80,27 @@ async function ethCall(
           ]);
         }
         const author = chain.anon.get(id);
-        return contract.encodeFunctionResult("reviews", [
-          false,
-          1,
-          author ?? STRANGER,
-          ZERO,
-          id,
-          createdAt(chain, id),
-          "a review",
-          author
-            ? JSON.stringify({ description: "x", source: "anon.ethos.network" })
-            : JSON.stringify({ description: "x" }),
-          ["1234", "x.com"],
-        ]);
+        const post = chain.posts?.get(id);
+        const encode = (reviewId: bigint, at: number, metadata: string) =>
+          contract.encodeFunctionResult("reviews", [
+            false,
+            1,
+            author ?? post?.author ?? STRANGER,
+            ZERO,
+            reviewId,
+            at,
+            "a review",
+            metadata,
+            ["1234", "x.com"],
+          ]);
+        if (author) return encode(id, createdAt(chain, id), APP_METADATA);
+        if (post) return encode(id, createdAt(chain, id), post.metadata);
+        // A stranger's plain review: encoded once, then only its id and time
+        // (the fifth and sixth words) are written in, which is much faster.
+        plain ??= encode(0n, 0, JSON.stringify({ description: "x" }));
+        const word = (n: bigint | number) => n.toString(16).padStart(64, "0");
+        return plain.slice(0, 2 + 64 * 4) + word(id) +
+          word(createdAt(chain, id)) + plain.slice(2 + 64 * 6);
       }
       if (call?.name === "reviewIdsByAuthorAddress") {
         const author = String(call.args[0]).toLowerCase();
@@ -137,7 +159,10 @@ export async function answerRpc(
         return {
           jsonrpc: "2.0",
           id,
-          error: { code: -32000, message: "header not found" },
+          error: {
+            code: -32000,
+            message: chain.failWords ?? "header not found",
+          },
         };
       }
       return ok(await ethCall(chain, params[0]));
@@ -163,6 +188,20 @@ if (import.meta.main) {
   };
   const failFrom = Number(Deno.env.get("FAKE_FAIL_FROM_CALL") || 0);
   if (failFrom) chain.failCall = (n) => n >= failFrom;
+  chain.failWords = Deno.env.get("FAKE_FAIL_WORDS") || undefined;
+  // What the chain holds besides: "copy" is one stranger's newer review with
+  // the app's metadata copied, "tie" is three of them, "none" has no review
+  // of the app's at all.
+  const kind = Deno.env.get("FAKE_CHAIN") || "good";
+  if (kind === "none") chain.anon.clear();
+  const copies = kind === "copy"
+    ? [4990n]
+    : kind === "tie"
+    ? [4988n, 4989n, 4990n]
+    : [];
+  chain.posts = new Map(
+    copies.map((id) => [id, { author: STRANGER, metadata: APP_METADATA }]),
+  );
   // What the fake Blockscout says: agree, disagree, or a challenge page.
   const explorer = Deno.env.get("FAKE_BLOCKSCOUT") || "challenge";
   Deno.serve(
@@ -172,6 +211,7 @@ if (import.meta.main) {
         return Response.json(await answerRpc(chain, await request.json()));
       }
       const path = new URL(request.url).pathname;
+      if (explorer === "hang") await new Promise(() => {});
       if (explorer === "challenge" || !path.endsWith("/transactions")) {
         return new Response("<html><title>Just a moment...</title></html>", {
           status: 403,

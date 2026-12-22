@@ -4,7 +4,8 @@
 #
 # Nothing here can change anything: no secrets, no key, a read-only token, and the script only reads
 # (scripts/prove_review_count.ts: eth_getBlockByNumber, eth_getTransactionCount, eth_call, and GETs to Blockscout).
-# The table of runs is in the job summary; the verdict and the runs are also notices on the check run.
+# The table of runs is in the job summary; the verdict, the wallet's public address with how it was found (or why it
+# was not) and the runs are also annotations on the check run, which can be read without signing in.
 name: Live review count
 
 on:
@@ -37,7 +38,8 @@ permissions:
 jobs:
   prove:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    # The wallet search may take 5 minutes (SCAN_BUDGET_MS in the script), then come the 20 runs and Blockscout.
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

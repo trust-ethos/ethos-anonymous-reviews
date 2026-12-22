@@ -1149,7 +1149,11 @@ Deno.test("'already known' is never answered as not posted, and nothing is sent 
 
       // Trying again at once sends nothing either: the known transaction is
       // still on its way, which the count sees as the wallet being busy.
-      const retry = await postReview(world, "target_handle", world.addReviewer());
+      const retry = await postReview(
+        world,
+        "target_handle",
+        world.addReviewer(),
+      );
       assertEquals(retry.status, 503);
       assertEquals(sends(world), 1, where);
       await assertNothingAboutTheReviewer(world, [result, retry]);
