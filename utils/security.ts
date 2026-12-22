@@ -265,19 +265,77 @@ export function validateAndConsumeNonce(nonce: string): boolean {
 }
 
 // Content validation
+export const MAX_TITLE_CHARS = 200;
+export const MAX_DESCRIPTION_CHARS = 2000;
+// UTF-8 needs at most 3 bytes per character counted by .length, so these caps
+// accept every title and description within the character limits, in any
+// script and with emoji. They are the sizes the onchain gas limit is derived
+// from (utils/blockchain.ts).
+export const MAX_TITLE_BYTES = MAX_TITLE_CHARS * 3;
+export const MAX_DESCRIPTION_BYTES = MAX_DESCRIPTION_CHARS * 3;
+
+export function utf8ByteLength(text: string): number {
+  return encoder.encode(text).length;
+}
+
+// Bytes a description takes inside the review's metadata JSON, where quotes,
+// backslashes, line breaks and control characters are written as escapes.
+export function storedDescriptionBytes(description: string): number {
+  return utf8ByteLength(JSON.stringify(description)) - 2;
+}
+
+// The first listed field of a parsed request body that is present but is not
+// text. Missing fields are left to each route's own required-field check.
+export function nonTextField(
+  body: Record<string, unknown>,
+  fields: string[],
+): string | null {
+  for (const field of fields) {
+    const value = body[field];
+    if (value !== undefined && value !== null && typeof value !== "string") {
+      return field;
+    }
+  }
+  return null;
+}
+
+export function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export function validateReviewContent(
-  title: string,
-  description: string,
+  title: unknown,
+  description: unknown,
 ): { valid: boolean; error?: string } {
-  // Length limits
-  if (title.length > 200) {
-    return { valid: false, error: "Title too long (max 200 characters)" };
+  if (typeof title !== "string" || typeof description !== "string") {
+    return { valid: false, error: "Title and description must be text" };
   }
 
-  if (description.length > 2000) {
+  if (!title.isWellFormed() || !description.isWellFormed()) {
     return {
       valid: false,
-      error: "Description too long (max 2000 characters)",
+      error: "Title or description contains invalid characters",
+    };
+  }
+
+  // Length limits
+  if (
+    title.length > MAX_TITLE_CHARS ||
+    utf8ByteLength(title) > MAX_TITLE_BYTES
+  ) {
+    return {
+      valid: false,
+      error: `Title too long (max ${MAX_TITLE_CHARS} characters)`,
+    };
+  }
+
+  if (
+    description.length > MAX_DESCRIPTION_CHARS ||
+    storedDescriptionBytes(description) > MAX_DESCRIPTION_BYTES
+  ) {
+    return {
+      valid: false,
+      error: `Description too long (max ${MAX_DESCRIPTION_CHARS} characters)`,
     };
   }
 

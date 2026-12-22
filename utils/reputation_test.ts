@@ -40,7 +40,13 @@ Deno.test("score 1600 is reputable", async () => {
     () => Promise.resolve(jsonResponse([{ score: 1600 }])),
     () => getReviewerReputation("123"),
   );
-  assertEquals(result, { ok: true, score: 1600, level: "reputable" });
+  assertEquals(result, {
+    ok: true,
+    score: 1600,
+    level: "reputable",
+    profileId: null,
+    xAccountIds: [],
+  });
 });
 
 Deno.test("score 2000 is exemplary", async () => {
@@ -48,7 +54,13 @@ Deno.test("score 2000 is exemplary", async () => {
     () => Promise.resolve(jsonResponse([{ score: 2000 }])),
     () => getReviewerReputation("123"),
   );
-  assertEquals(result, { ok: true, score: 2000, level: "exemplary" });
+  assertEquals(result, {
+    ok: true,
+    score: 2000,
+    level: "exemplary",
+    profileId: null,
+    xAccountIds: [],
+  });
 });
 
 Deno.test("empty array is rejected", async () => {

@@ -1,5 +1,5 @@
 import { Handlers } from "$fresh/server.ts";
-import { verifySecureSession, validateCSRFToken, validateAndConsumeNonce, checkRateLimit, validateOrigin, validateReviewContent } from "../../../utils/security.ts";
+import { verifySecureSession, validateCSRFToken, validateAndConsumeNonce, checkRateLimit, validateOrigin, validateReviewContent, isJsonObject, nonTextField } from "../../../utils/security.ts";
 import { sendSlashNotification } from "../../../utils/discord.ts";
 import { getReviewerReputation } from "../../../utils/reputation.ts";
 
@@ -34,6 +34,16 @@ export const handler: Handlers = {
       } catch (error) {
         console.log("❌ Invalid JSON in request body:", error);
         return new Response(JSON.stringify({ error: "Invalid JSON in request body" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      // Every text field must be an actual string before anything reads it
+      const wrongType = !isJsonObject(body) ||
+        nonTextField(body, ["profileUsername", "title", "description", "csrfToken", "requestNonce"]);
+      if (wrongType) {
+        return new Response(JSON.stringify({ error: "Invalid request body: text fields must be strings" }), {
           status: 400,
           headers: { "Content-Type": "application/json" },
         });

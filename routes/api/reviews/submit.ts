@@ -7,10 +7,19 @@ import {
   validateOrigin, 
   validateAndConsumeNonce,
   validateReviewContent,
+  isJsonObject,
+  nonTextField,
   type SecureSession 
 } from "../../../utils/security.ts";
 import { sendSimpleDiscordNotification } from "../../../utils/discord.ts";
-import { getReviewerReputation } from "../../../utils/reputation.ts";
+import {
+  getReviewerReputation,
+  isSelfReview,
+  linkedXAccountIds,
+  type ReviewParty,
+  SELF_REVIEW_ERROR,
+  toProfileId,
+} from "../../../utils/reputation.ts";
 
 interface TwitterSession {
   user: {
@@ -51,8 +60,9 @@ interface EthosUser {
 
 type EthosUserResponse = EthosUser[];
 
-// Function to resolve X account ID from Ethos API
-async function resolveXAccountId(username: string): Promise<string | null> {
+// Resolves the review target from the Ethos API: its X account ID, plus the
+// Ethos profile and linked X accounts the same record carries.
+async function resolveReviewTarget(username: string): Promise<ReviewParty | null> {
   try {
     console.log("🔍 Resolving X account ID for review target...");
     
@@ -82,6 +92,8 @@ async function resolveXAccountId(username: string): Promise<string | null> {
     }
 
     const userProfile = ethosData[0];
+    const profileId = toProfileId(userProfile.profileId);
+    const xAccountIds = linkedXAccountIds(userProfile.userkeys);
     
     // Debug logging for userkeys
     console.log("🔍 Debug: Target profile userkeys:", {
@@ -98,7 +110,7 @@ async function resolveXAccountId(username: string): Promise<string | null> {
       const accountId = xServiceKey.replace('service:x.com:', '');
       console.log("✅ Found X account ID in userkeys:", accountId);
       console.log("🎯 Will create attestation for: x.com/" + accountId + " (using actual X.com user ID from userkeys)");
-      return accountId;
+      return { xAccountId: accountId, profileId, xAccountIds };
     }
     
     // Second try: Use Ethos Twitter user API to get actual X.com ID
@@ -117,10 +129,10 @@ async function resolveXAccountId(username: string): Promise<string | null> {
         const twitterUserData = await twitterUserResponse.json();
         
         if (twitterUserData.ok && twitterUserData.data && twitterUserData.data.id) {
-          const xAccountId = twitterUserData.data.id;
+          const xAccountId = String(twitterUserData.data.id);
           console.log("✅ Found X account ID via Twitter user API:", xAccountId);
           console.log("🎯 Will create attestation for: x.com/" + xAccountId + " (using actual X.com user ID from Twitter API)");
-          return xAccountId;
+          return { xAccountId, profileId, xAccountIds };
         } else {
           console.log("❌ Twitter user API returned invalid data:", twitterUserData);
         }
@@ -210,6 +222,16 @@ export const handler: Handlers = {
         });
       }
 
+      // Every text field must be an actual string before anything reads it
+      const wrongType = !isJsonObject(body) ||
+        nonTextField(body, ["profileUsername", "title", "description", "sentiment", "csrfToken", "requestNonce"]);
+      if (wrongType) {
+        return new Response(JSON.stringify({ error: "Invalid request body: text fields must be strings" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
       console.log("📝 Review data received:", {
         profileUsername: body.profileUsername,
         sentiment: body.sentiment,
@@ -268,9 +290,10 @@ export const handler: Handlers = {
         targetUsername: body.profileUsername,
       });
       
-      const xAccountId = await resolveXAccountId(body.profileUsername);
+      const target = await resolveReviewTarget(body.profileUsername);
+      const xAccountId = target?.xAccountId;
       
-      if (!xAccountId) {
+      if (!target || !xAccountId) {
         return new Response(JSON.stringify({ 
           error: `Unable to resolve X.com account ID for @${body.profileUsername}. We tried both the Ethos userkeys and the Twitter user API, but neither provided a valid X.com user ID.`,
           details: "Reviews require actual X.com user IDs for data integrity - we do not fall back to usernames.",
@@ -291,6 +314,22 @@ export const handler: Handlers = {
         isActualXId: xAccountId !== body.profileUsername,
         attestationTarget: `x.com/${xAccountId}`
       });
+
+      // Refuse a review of the reviewer's own X account or own Ethos profile.
+      // Both sides come from the server's own lookups, never from the request
+      // body. Deliberately not logged: next to the target logged above, a line
+      // here would say who the reviewer is.
+      const reviewer: ReviewParty = {
+        xAccountId: session.user.id,
+        profileId: reputation.profileId,
+        xAccountIds: reputation.xAccountIds,
+      };
+      if (isSelfReview(reviewer, target)) {
+        return new Response(JSON.stringify({ error: SELF_REVIEW_ERROR }), {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
 
       // 12. Disclaimer level comes only from the server-side reputation lookup
       const reviewerReputationLevel = reputation.level;

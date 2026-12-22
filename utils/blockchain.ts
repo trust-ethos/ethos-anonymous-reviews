@@ -1,4 +1,10 @@
 import { ethers } from "ethers";
+import {
+  MAX_DESCRIPTION_BYTES,
+  MAX_TITLE_BYTES,
+  utf8ByteLength,
+  validateReviewContent,
+} from "./security.ts";
 
 // Environment configuration
 export interface BlockchainConfig {
@@ -87,7 +93,79 @@ export interface ReviewSubmissionResult {
   reviewId?: number;
 }
 
+const ANONYMOUS_DISCLAIMER =
+  "_This review was left anonymously by a **reputable+** Ethos user via anon.ethos.network_\n\n";
+
+// The metadata string stored onchain with a review.
+function buildMetadata(description: string): string {
+  return JSON.stringify({
+    description: ANONYMOUS_DISCLAIMER + description,
+    source: "anon.ethos.network",
+  });
+}
+
+// Largest sizes, in UTF-8 bytes, of the strings addReview stores.
+export const MAX_ACCOUNT_BYTES = 64; // X account ids are about 20 digits
+const SERVICE_BYTES = utf8ByteLength("x.com");
+export const MAX_METADATA_BYTES = utf8ByteLength(buildMetadata("")) +
+  MAX_DESCRIPTION_BYTES;
+
+// What a review costs, counted from what the contract does with it:
+// - every 32 bytes of a stored string fills a fresh storage slot (20,000 gas
+//   to set it + 2,100 for first access), plus one slot for the length;
+// - every byte is also paid for as calldata (16 gas, counted as non-zero),
+//   with 512 bytes allowed for the ABI layout around the strings;
+// - a fixed allowance for the rest of the call: the base transaction, the
+//   review's other fields and indexes, profile lookups and the event.
+const GAS_PER_STORAGE_SLOT = 22_100;
+const GAS_PER_CALLDATA_BYTE = 16;
+const ABI_LAYOUT_BYTES = 512;
+const FIXED_GAS = 500_000;
+const GAS_HEADROOM = 1.25;
+
+export function estimateReviewGas(
+  commentBytes: number,
+  metadataBytes: number,
+  accountBytes: number,
+): number {
+  const strings = [commentBytes, metadataBytes, accountBytes, SERVICE_BYTES];
+  const slots = strings.reduce((n, bytes) => n + Math.ceil(bytes / 32) + 1, 0);
+  const calldataBytes = strings.reduce((n, bytes) => n + bytes, ABI_LAYOUT_BYTES);
+  return FIXED_GAS + slots * GAS_PER_STORAGE_SLOT +
+    calldataBytes * GAS_PER_CALLDATA_BYTE;
+}
+
+// The gas limit sent with every addReview: the largest review allowed plus
+// 25% headroom, rounded up to the next 100,000. Unused gas is not charged.
+export const REVIEW_GAS_LIMIT = Math.ceil(
+  estimateReviewGas(MAX_TITLE_BYTES, MAX_METADATA_BYTES, MAX_ACCOUNT_BYTES) *
+    GAS_HEADROOM / 100_000,
+) * 100_000;
+
+// Builds the review contract bound to the app wallet. Kept in one replaceable
+// place so tests can stand in a fake and never sign or send anything.
+export const reviewChain = {
+  connect(config: BlockchainConfig): ethers.Contract {
+    const provider = new ethers.JsonRpcProvider(config.rpcUrl);
+    const wallet = new ethers.Wallet(config.privateKey, provider);
+    return new ethers.Contract(config.contractAddress, REVIEW_CONTRACT_ABI, wallet);
+  },
+};
+
 export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmissionResult> {
+  // Check type and size again here, before a wallet exists to sign with, so
+  // no caller can put more onchain than the gas limit was sized for.
+  const content = validateReviewContent(reviewData.comment, reviewData.description);
+  if (!content.valid) {
+    throw new Error(content.error);
+  }
+  if (
+    typeof reviewData.subjectXAccountId !== "string" ||
+    utf8ByteLength(reviewData.subjectXAccountId) > MAX_ACCOUNT_BYTES
+  ) {
+    throw new Error("Subject X account ID is not valid");
+  }
+
   const config = getBlockchainConfig();
   
   if (!config.privateKey) {
@@ -98,12 +176,8 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
     throw new Error("Contract address not configured");
   }
 
-  // Create provider and wallet
-  const provider = new ethers.JsonRpcProvider(config.rpcUrl);
-  const wallet = new ethers.Wallet(config.privateKey, provider);
-  
-  // Create contract instance
-  const contract = new ethers.Contract(config.contractAddress, REVIEW_CONTRACT_ABI, wallet);
+  // Create provider, wallet and contract instance
+  const contract = reviewChain.connect(config);
   
   // Prepare description with anonymous disclaimer
   const reputationLevel = "reputable+"; // Always use "reputable+" to protect anonymity
@@ -111,14 +185,12 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
     protected: reputationLevel,
     note: "Always showing 'reputable+' to protect reviewer anonymity"
   });
-  const anonymousDisclaimer = `_This review was left anonymously by a **${reputationLevel}** Ethos user via anon.ethos.network_\n\n`;
-  const fullDescription = anonymousDisclaimer + reviewData.description;
-  
+
   // Prepare metadata JSON
-  const metadata = JSON.stringify({
-    description: fullDescription,
-    source: "anon.ethos.network"
-  });
+  const metadata = buildMetadata(reviewData.description);
+  if (utf8ByteLength(metadata) > MAX_METADATA_BYTES) {
+    throw new Error("Review is too large");
+  }
   
   // Prepare attestation details - use subject's X account ID for attestation
   if (!reviewData.subjectXAccountId) {
@@ -145,15 +217,23 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
       contractAddress: config.contractAddress
     });
     
-    // Submit transaction
-    const tx = await contract.addReview(
+    const args = [
       score,
       reviewData.subjectAddress,
       "0x0000000000000000000000000000000000000000", // No payment token (ETH)
       reviewData.comment,
       metadata,
-      attestationDetails
-    );
+      attestationDetails,
+    ];
+    const overrides = { gasLimit: REVIEW_GAS_LIMIT };
+
+    // A fixed gas limit skips the gas estimate that used to stop a failing
+    // call before it was sent. Simulate it instead (nothing is signed): a
+    // review that would revert or run out of gas is refused here for free.
+    await contract.addReview.staticCall(...args, overrides);
+
+    // Submit transaction
+    const tx = await contract.addReview(...args, overrides);
     
     console.log("📝 Transaction submitted, waiting for confirmation...", tx.hash);
     
