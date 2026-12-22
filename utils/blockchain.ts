@@ -6,10 +6,12 @@ import {
   validateReviewContent,
 } from "./security.ts";
 import {
+  alreadyKnown,
   type ChainReader,
   lostNonceRace,
   reserveReviewSlot,
   ReviewCapError,
+  ReviewMaybeSentError,
 } from "./review_caps.ts";
 
 // Environment configuration
@@ -338,6 +340,10 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
   } catch (error) {
     // A cap refusal, or a failed count, goes to the caller as it is.
     if (error instanceof ReviewCapError) throw error;
+    // The node already holds this same transaction and it may still land.
+    // Checked before the nonce races: this one must never read as not posted,
+    // and nothing is sent again.
+    if (alreadyKnown(error)) throw new ReviewMaybeSentError();
     // Another transaction from the wallet took the nonce first: this review
     // was not posted and the count it passed is out of date.
     if (lostNonceRace(error)) throw new ReviewCapError("busy");

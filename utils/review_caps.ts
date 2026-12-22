@@ -408,6 +408,43 @@ export function lostNonceRace(error: unknown): boolean {
     return true;
   }
   const message = error instanceof Error ? error.message : String(error);
-  return /nonce too low|nonce has already been used|already known|replacement transaction underpriced/i
+  return /nonce too low|nonce has already been used|replacement transaction underpriced/i
     .test(message);
+}
+
+/**
+ * True when the node refused a send with "already known": it already holds
+ * this very transaction, which may still land. That is not a lost race, and
+ * nothing here may say the review was not posted.
+ *
+ * ethers 6.13.2 has no code of its own for it: the send rejects with
+ * UNKNOWN_ERROR ("could not coalesce error") and the node's words are in
+ * `error.error.message`, or deeper when an RPC wraps them (`error.error.data`),
+ * and only by the way in `error.message`. So the error is searched, not just
+ * its message.
+ */
+export function alreadyKnown(error: unknown, depth = 0): boolean {
+  if (typeof error === "string") return /already known/i.test(error);
+  if (typeof error !== "object" || error === null || depth > 5) return false;
+  const { message, shortMessage, error: inner, info, data, cause } =
+    error as Record<string, unknown>;
+  return [message, shortMessage, inner, info, data, cause].some((part) =>
+    alreadyKnown(part, depth + 1)
+  );
+}
+
+/**
+ * The node already holds this review's transaction, so it may be posted
+ * although no receipt was seen. What the person is told says so, and asks
+ * them to look before sending it again. Not a 503: nothing should retry it.
+ */
+export class ReviewMaybeSentError extends Error {
+  readonly status = 409;
+
+  constructor() {
+    super(
+      "Your review may already have been sent. Please check the profile on Ethos before trying again.",
+    );
+    this.name = "ReviewMaybeSentError";
+  }
 }

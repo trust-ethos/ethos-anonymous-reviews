@@ -229,6 +229,10 @@ export default function ReviewForm() {
         reviewTitle.value = "";
         reviewDescription.value = "";
         sentiment.value = "";
+      } else if (result.maybeSent) {
+        // The network already holds this review: it may be posted, so this
+        // must not read as a failure.
+        alert(result.error);
       } else {
         console.error("❌ Review submission failed:", result);
         alert(`Failed to submit review: ${result.error || "Unknown error"}`);

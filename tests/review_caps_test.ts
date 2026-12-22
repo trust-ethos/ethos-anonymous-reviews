@@ -1058,6 +1058,174 @@ Deno.test("a transaction replaced while waiting for confirmation is reported as 
   });
 });
 
+// What a send that the node answers "already known" rejects with. The first
+// two are what ethers 6.13.2 really builds (UNKNOWN_ERROR, "could not coalesce
+// error"): once with the node's words copied into the message, as ethers
+// does, and once with them only inside the error, as an RPC that wraps the
+// node's answer leaves them.
+const ALREADY_KNOWN: Record<string, () => Error> = {
+  "in the error's message": () =>
+    Object.assign(
+      new Error(
+        'could not coalesce error (error={ "code": -32000, "message": "already known" }, payload={ "id": 9, "jsonrpc": "2.0", "method": "eth_sendRawTransaction", "params": [ "0x02f8" ] }, code=UNKNOWN_ERROR, version=6.13.2)',
+      ),
+      { code: "UNKNOWN_ERROR", shortMessage: "could not coalesce error" },
+    ),
+  "nested in the error, not in its message": () =>
+    Object.assign(new Error("could not coalesce error"), {
+      code: "UNKNOWN_ERROR",
+      shortMessage: "could not coalesce error",
+      error: {
+        code: -32603,
+        message: "Internal error",
+        data: { code: -32000, message: "already known" },
+      },
+    }),
+  "nested in the error's info": () =>
+    Object.assign(new Error("processing response error"), {
+      code: "SERVER_ERROR",
+      info: { error: { code: -32000, message: "ALREADY KNOWN" } },
+    }),
+};
+
+/** Makes the fake contract's send reject with `error`; the count is real. */
+function sendRejectsWith(world: World, error: () => Error) {
+  const { fake } = world;
+  world.chain.reviewChain.connect = () => {
+    const contract = fake.contract();
+    const addReview = Object.assign(
+      (...args: unknown[]) => {
+        fake.requests.push(["addReview", args]);
+        // The node holds the transaction: it is on its way, not in a block.
+        fake.pending = 1;
+        return Promise.reject(error());
+      },
+      { staticCall: contract.addReview.staticCall },
+    );
+    return { ...contract, addReview } as unknown as ReturnType<
+      typeof world.chain.reviewChain.connect
+    >;
+  };
+}
+
+function sends(world: World): number {
+  return world.fake.requests.filter((request) =>
+    (request as unknown[])[0] === "addReview"
+  ).length;
+}
+
+Deno.test("'already known' is never answered as not posted, and nothing is sent again", async () => {
+  for (const [where, error] of Object.entries(ALREADY_KNOWN)) {
+    await withWorld(async (world) => {
+      world.addTarget("target_handle");
+      sendRejectsWith(world, error);
+
+      const result = await postReview(world);
+      assertEquals(result.status, 409, where);
+      assertEquals(result.body, {
+        error:
+          "Your review may already have been sent. Please check the profile on Ethos before trying again.",
+        maybeSent: true,
+      }, where);
+      // Not a failure, not "busy", no invitation to try again straight away,
+      // and none of the error's own text (it carries the signed transaction).
+      const said = JSON.stringify(result.body);
+      for (
+        const wrong of [
+          /not posted/i,
+          /fail/i,
+          /another review/i,
+          /in a moment/i,
+          /later/i,
+          /coalesce|0x02f8/i,
+        ]
+      ) {
+        assert(!wrong.test(said), `${where}: says ${wrong}`);
+      }
+      // One send, and no second one behind the person's back.
+      assertEquals(sends(world), 1, where);
+      assertEquals(world.fake.posted, []);
+      assert(!world.logs.some((line) => line.includes("Review not posted")));
+
+      // Trying again at once sends nothing either: the known transaction is
+      // still on its way, which the count sees as the wallet being busy.
+      const retry = await postReview(world, "target_handle", world.addReviewer());
+      assertEquals(retry.status, 503);
+      assertEquals(sends(world), 1, where);
+      await assertNothingAboutTheReviewer(world, [result, retry]);
+    });
+  }
+});
+
+Deno.test("'already known' is not a lost nonce race, wherever the words are", async () => {
+  await withWorld((world) => {
+    const { caps } = world;
+    for (const [where, error] of Object.entries(ALREADY_KNOWN)) {
+      assert(caps.alreadyKnown(error()), where);
+      assert(!caps.lostNonceRace(error()), where);
+    }
+    assert(caps.alreadyKnown("already known"));
+    for (
+      const other of [
+        new Error("nonce too low"),
+        new Error("replacement transaction underpriced"),
+        new Error("rpc is down"),
+        Object.assign(new Error("x"), { info: { error: { message: "y" } } }),
+        null,
+        undefined,
+        42,
+      ]
+    ) {
+      assert(!caps.alreadyKnown(other));
+    }
+    // An error that points at itself is searched without going round forever.
+    const loop: Record<string, unknown> = { message: "x" };
+    loop.cause = loop;
+    assert(!caps.alreadyKnown(loop));
+    return Promise.resolve();
+  });
+});
+
+Deno.test("'nonce too low' and 'replacement transaction underpriced' still answer busy", async () => {
+  const races: Array<() => Error> = [
+    // As a node words them.
+    () => new Error("nonce too low: next nonce 94, tx nonce 93"),
+    () => new Error("replacement transaction underpriced"),
+    // As ethers 6.13.2 reports them.
+    () =>
+      Object.assign(new Error("nonce has already been used"), {
+        code: "NONCE_EXPIRED",
+        info: { error: { code: -32000, message: "nonce too low" } },
+      }),
+    () =>
+      Object.assign(new Error("replacement fee too low"), {
+        code: "REPLACEMENT_UNDERPRICED",
+        info: {
+          error: {
+            code: -32000,
+            message: "replacement transaction underpriced",
+          },
+        },
+      }),
+  ];
+  for (const error of races) {
+    await withWorld(async (world) => {
+      world.addTarget("target_handle");
+      sendRejectsWith(world, error);
+
+      assert(world.caps.lostNonceRace(error()));
+      assert(!world.caps.alreadyKnown(error()));
+      const result = await postReview(world);
+      assertEquals(result.status, 503);
+      assertEquals(result.body, {
+        error:
+          "Another review is being posted right now. Please try again in a moment.",
+      });
+      assertEquals(sends(world), 1);
+    });
+  }
+});
+
 Deno.test("the caps are named constants in one place and the existing per-reviewer limit is untouched", async () => {
   await withWorld(async (world) => {
     assertEquals(world.caps.MAX_REVIEWS_PER_TARGET_PER_DAY, 3);
