@@ -41,6 +41,12 @@ export interface FakeChain {
   calls: number;
   /** True to answer the nth eth_call (from 1) with a JSON-RPC error. */
   failCall?: (n: number) => boolean;
+  /** How many nonces have been asked for at a numbered block. */
+  nonceReads?: number;
+  /** True to answer the nth of those (from 1) with a JSON-RPC error. */
+  failNonce?: (n: number) => boolean;
+  /** Every block a nonce or an eth_call was asked at, as the node got it. */
+  askedAt?: string[];
 }
 
 /** When review `id` was created: a minute apart, the newest an hour ago. */
@@ -137,6 +143,20 @@ export async function answerRpc(
     case "eth_chainId":
       return ok("0x2105");
     case "eth_getTransactionCount":
+      chain.askedAt?.push(String(params[1]));
+      if (params[1] !== "pending") {
+        chain.nonceReads = (chain.nonceReads ?? 0) + 1;
+        if (chain.failNonce?.(chain.nonceReads)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32000,
+              message: chain.failWords ?? "header not found",
+            },
+          };
+        }
+      }
       return ok(hex(chain.nonce));
     case "eth_getBlockByNumber":
       return ok({
@@ -155,6 +175,7 @@ export async function answerRpc(
       });
     case "eth_call": {
       chain.calls++;
+      chain.askedAt?.push(String(params[1]));
       if (chain.failCall?.(chain.calls)) {
         return {
           jsonrpc: "2.0",

@@ -78,6 +78,13 @@ class FakeChain {
   headUnreadable = false;
   nonceUnreadable = false;
   /**
+   * Set to make the nonce read at a numbered block fail; `read` counts those
+   * reads from 1.
+   */
+  breakNonce?: (read: number) => Error | undefined;
+  /** How many nonces have been asked for at a numbered block. */
+  nonceReads = 0;
+  /**
    * Set to make an eth_call fail or lie. `read` counts the count's eth_calls
    * from 1; `honest` is what the chain would have answered.
    */
@@ -208,7 +215,11 @@ class FakeChain {
         if (this.nonceUnreadable) {
           return Promise.reject(new Error("rpc is down"));
         }
-        if (tag !== "pending") this.events.push("counted");
+        if (tag !== "pending") {
+          const broken = this.breakNonce?.(++this.nonceReads);
+          if (broken) return Promise.reject(broken);
+          this.events.push("counted");
+        }
         return Promise.resolve(
           tag === "pending" ? this.nonce + this.pending : this.nonce,
         );
@@ -378,8 +389,12 @@ async function withWorld<T>(fn: (world: World) => Promise<T>): Promise<T> {
   console.warn = capture;
   console.info = capture;
   console.debug = capture;
-  // The CSRF and nonce stores schedule hour-long clean-ups; skip them.
-  globalThis.setTimeout = (() => 0) as unknown as typeof setTimeout;
+  // The CSRF and nonce stores schedule hour-long clean-ups; skip them. The
+  // count's short pause before it tries again is left to run.
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) =>
+    Number(args[1]) >= MINUTE * 1000
+      ? 0
+      : real.setTimeout(...args)) as unknown as typeof setTimeout;
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
     if (url === "https://api.ethos.network/api/v2/users/by/x") {
@@ -568,7 +583,7 @@ Deno.test("under both caps a review is posted with the wallet's nonce, at 200 ms
         "call",
         "call",
       ]);
-      assert(reads.length <= caps.MAX_COUNT_READS);
+      assert(reads.length <= caps.MAX_READS_PER_ATTEMPT);
       for (const [kind, tx] of reads) {
         if (kind !== "call") continue;
         assertEquals((tx as CallRequest).to, MULTICALL3);
@@ -636,7 +651,7 @@ Deno.test("the 26th review from the wallet in 24 hours gets a 429 for every targ
     }
     assertEquals(fake.posted, []);
     assert(!fake.events.includes("simulated"));
-    assert(fake.countReads().length <= 2 * caps.MAX_COUNT_READS);
+    assert(fake.countReads().length <= 2 * caps.MAX_READS_PER_ATTEMPT);
   });
 
   // One fewer and the 25th goes through.
@@ -756,7 +771,7 @@ Deno.test("an index past the end of the wallet's list is the end of the list, no
   });
 });
 
-Deno.test("the count never makes more than MAX_COUNT_READS requests, however long the wallet's history", async () => {
+Deno.test("the count never makes more than MAX_READS_PER_ATTEMPT requests in one attempt, however long the wallet's history", async () => {
   // The wallet's nonce is far above its number of reviews, so the end of the
   // list has to be searched for.
   for (const [nonce, reviews] of [[150, 40], [1_000, 3], [30_000, 290]]) {
@@ -771,7 +786,7 @@ Deno.test("the count never makes more than MAX_COUNT_READS requests, however lon
       assertEquals(result.status, 200, `nonce ${nonce}`);
       const reads = fake.countReads().length;
       assert(reads > 5, `nonce ${nonce}: ${reads} reads`);
-      assert(reads <= caps.MAX_COUNT_READS, `nonce ${nonce}: ${reads} reads`);
+      assert(reads <= caps.MAX_READS_PER_ATTEMPT, `nonce ${nonce}: ${reads} reads`);
       assert(fake.reviewsRead <= caps.MAX_REVIEWS_PER_DAY);
 
       // The count was right: one more of this target is the 4th.
@@ -790,7 +805,7 @@ Deno.test("the count never makes more than MAX_COUNT_READS requests, however lon
     assertEquals(result.status, 503);
     assertEquals(result.body, UNAVAILABLE);
     assertEquals(fake.posted, []);
-    assert(fake.countReads().length <= caps.MAX_COUNT_READS);
+    assert(fake.countReads().length <= caps.MAX_READS_PER_ATTEMPT);
   });
 });
 
@@ -890,7 +905,7 @@ Deno.test("an RPC error, a rate-limit answer or a malformed answer at any read g
       assertEquals(world.fake.posted, [], label);
       assert(!world.fake.events.includes("simulated"), label);
       assert(
-        world.fake.countReads().length <= world.caps.MAX_COUNT_READS,
+        world.fake.countReads().length <= world.caps.MAX_READS_PER_ATTEMPT,
         label,
       );
       await assertNothingAboutTheReviewer(world, [result]);
@@ -1231,7 +1246,9 @@ Deno.test("the caps are named constants in one place and the existing per-review
     assertEquals(world.caps.MAX_REVIEWS_PER_TARGET_PER_DAY, 3);
     assertEquals(world.caps.MAX_REVIEWS_PER_DAY, 25);
     assertEquals(world.caps.CAP_WINDOW_SECONDS, 86_400);
-    assertEquals(world.caps.MAX_COUNT_READS, 9);
+    assertEquals(world.caps.MAX_COUNT_ATTEMPTS, 3);
+    assertEquals(world.caps.MAX_READS_PER_ATTEMPT, 9);
+    assertEquals(world.caps.MAX_COUNT_READS, 27);
 
     // The same person's fourth submission in five minutes is still refused
     // by the in-memory limit, before anything is asked of the chain.
