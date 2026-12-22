@@ -2,6 +2,7 @@ import { ethers } from "ethers";
 import {
   MAX_DESCRIPTION_BYTES,
   MAX_TITLE_BYTES,
+  safeErrorCode,
   utf8ByteLength,
   validateReviewContent,
 } from "./security.ts";
@@ -12,6 +13,8 @@ import {
   reserveReviewSlot,
   ReviewCapError,
   ReviewMaybeSentError,
+  ReviewNotPostedError,
+  type ReviewStage,
 } from "./review_caps.ts";
 
 // Environment configuration
@@ -177,11 +180,11 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
   const config = getBlockchainConfig();
   
   if (!config.privateKey) {
-    throw new Error("Private key not configured");
+    throw new ReviewNotPostedError("config", "PRIVATE_KEY_MISSING");
   }
   
   if (!config.contractAddress) {
-    throw new Error("Contract address not configured");
+    throw new ReviewNotPostedError("config", "CONTRACT_ADDRESS_MISSING");
   }
 
   // Create provider, wallet and contract instance
@@ -213,6 +216,10 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
   // Convert score to uint8 (0-2 scale for sentiment: 0=negative, 1=neutral, 2=positive)
   const score = Math.max(0, Math.min(2, reviewData.score));
   
+  // How far this review has got, for the catch at the end: until "send"
+  // nothing has been signed, and from "send" on the transaction may be out.
+  let stage: ReviewStage = "count";
+
   try {
     console.log("🔗 Submitting review to blockchain with parameters:", {
       sentiment: score,
@@ -254,15 +261,19 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
     // A fixed gas limit skips the gas estimate that used to stop a failing
     // call before it was sent. Simulate it instead (nothing is signed): a
     // review that would revert or run out of gas is refused here for free.
+    stage = "simulate";
     await contract.addReview.staticCall(...args, overrides);
 
     // Submit transaction
+    stage = "send";
     const tx = await contract.addReview(...args, { ...overrides, nonce });
     
     console.log("📝 Transaction submitted, waiting for confirmation...", tx.hash);
     
     // Wait for confirmation with timeout (max 5 minutes)
+    stage = "confirm";
     const receipt = await tx.wait(3); // Wait for 3 confirmations for reliability
+    stage = "confirmed";
     console.log("✅ Transaction confirmed with", receipt.confirmations, "confirmations:", receipt.hash);
     
     // Parse events to extract review ID with improved error handling
@@ -347,9 +358,38 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
     // Another transaction from the wallet took the nonce first: this review
     // was not posted and the count it passed is out of date.
     if (lostNonceRace(error)) throw new ReviewCapError("busy");
-    console.error("Blockchain submission error:", error);
-    throw new Error(`Failed to submit review to blockchain: ${error instanceof Error ? error.message : String(error)}`);
+
+    // Anything else. The error itself goes no further, not to the log and
+    // not to the caller: an ethers send error carries the raw signed
+    // transaction in its message, its stack and its properties, and anyone
+    // holding that can broadcast it. Only the stage and a code from a known
+    // list leave here, for the route to log.
+    const code = safeErrorCode(error);
+    // Nothing was signed or sent before the send, so it was not posted.
+    if (stage === "count" || stage === "simulate") {
+      throw new ReviewNotPostedError(stage, code);
+    }
+    // The transaction was confirmed in a block and it reverted: not posted.
+    if (stage === "confirm" && confirmedRevert(error)) {
+      throw new ReviewNotPostedError(stage, "REVERTED");
+    }
+    // The send was attempted and nothing proves how it ended: the review
+    // may be posted, or may still land.
+    throw new ReviewMaybeSentError(stage, code);
   }
+}
+
+/**
+ * True for what ethers 6.13.2 rejects `tx.wait()` with when the transaction
+ * is in a block and failed there: CALL_EXCEPTION with the receipt, whose
+ * status is 0. A CALL_EXCEPTION without that receipt proves nothing.
+ */
+function confirmedRevert(error: unknown): boolean {
+  const { code, receipt } = (error ?? {}) as {
+    code?: unknown;
+    receipt?: { status?: unknown } | null;
+  };
+  return code === "CALL_EXCEPTION" && receipt?.status === 0;
 }
 
 export function isValidEthereumAddress(address: string): boolean {

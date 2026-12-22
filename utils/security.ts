@@ -369,3 +369,55 @@ export function validateReviewContent(
 
   return { valid: true };
 }
+
+// What ethers 6 puts in `error.code`, and the names of JavaScript's own
+// errors. Nothing else about an unexpected error is safe to log: an ethers
+// send error carries the raw signed transaction in its message, its stack
+// and its properties, and an RPC error can carry the provider URL.
+const KNOWN_ERROR_CODES = new Set([
+  "UNKNOWN_ERROR",
+  "NOT_IMPLEMENTED",
+  "UNSUPPORTED_OPERATION",
+  "NETWORK_ERROR",
+  "SERVER_ERROR",
+  "TIMEOUT",
+  "BAD_DATA",
+  "CANCELLED",
+  "BUFFER_OVERRUN",
+  "NUMERIC_FAULT",
+  "INVALID_ARGUMENT",
+  "MISSING_ARGUMENT",
+  "UNEXPECTED_ARGUMENT",
+  "VALUE_MISMATCH",
+  "CALL_EXCEPTION",
+  "INSUFFICIENT_FUNDS",
+  "NONCE_EXPIRED",
+  "REPLACEMENT_UNDERPRICED",
+  "TRANSACTION_REPLACED",
+  "UNCONFIGURED_NAME",
+  "OFFCHAIN_FAULT",
+  "ACTION_REJECTED",
+  "TypeError",
+  "RangeError",
+  "ReferenceError",
+  "SyntaxError",
+  "URIError",
+  "AbortError",
+  "TimeoutError",
+]);
+
+/**
+ * A word for an unexpected error that is safe to log: its ethers code or its
+ * JavaScript error name when that is one of the known ones, otherwise
+ * "OTHER". Never any of the error's own text.
+ */
+export function safeErrorCode(error: unknown): string {
+  try {
+    const { code, name } = (error ?? {}) as { code?: unknown; name?: unknown };
+    if (typeof code === "string" && KNOWN_ERROR_CODES.has(code)) return code;
+    if (typeof name === "string" && KNOWN_ERROR_CODES.has(name)) return name;
+  } catch {
+    // An error that cannot even be read.
+  }
+  return "OTHER";
+}

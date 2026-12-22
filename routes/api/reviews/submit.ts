@@ -10,12 +10,15 @@ import {
   isXHandle,
   isJsonObject,
   nonTextField,
+  safeErrorCode,
   type SecureSession 
 } from "../../../utils/security.ts";
 import { sendSimpleDiscordNotification } from "../../../utils/discord.ts";
 import {
   ReviewCapError,
   ReviewMaybeSentError,
+  ReviewNotPostedError,
+  REVIEW_NOT_POSTED_MESSAGE,
 } from "../../../utils/review_caps.ts";
 import {
   getReviewerReputation,
@@ -165,6 +168,10 @@ export const handler: Handlers = {
   async POST(req) {
     console.log("🔄 Processing secure review submission...");
     
+    // True once the review is confirmed onchain: nothing that goes wrong
+    // after that may be answered as "not posted".
+    let confirmed = false;
+
     try {
       // 1. Validate request origin
       if (!validateOrigin(req)) {
@@ -388,6 +395,7 @@ export const handler: Handlers = {
       // 14. Submit to blockchain and wait for confirmation
       console.log("🔗 Submitting review to blockchain, this may take 30-60 seconds...");
       const result: ReviewSubmissionResult = await submitReview(reviewData);
+      confirmed = true;
 
       console.log("✅ Review confirmed on blockchain:", {
         transactionHash: result.transactionHash,
@@ -441,11 +449,16 @@ export const handler: Handlers = {
         });
       }
 
-      // The node already holds this review's transaction: it may be posted.
-      // Never answered as not posted; `maybeSent` tells the form not to say
-      // it failed. Nothing about the reviewer or the target is logged.
+      // The review's transaction may be with the network: the node already
+      // held it, or the send or the wait for confirmation failed without
+      // proving anything. Never answered as not posted; `maybeSent` tells the
+      // form not to say it failed. Only the stage and a known code are
+      // logged: nothing of the error, the reviewer or the target.
       if (error instanceof ReviewMaybeSentError) {
-        console.log("⏳ Review may already be sent: the node already knew the transaction");
+        console.log("⏳ Review may have been sent:", {
+          stage: error.stage,
+          code: error.code,
+        });
         return new Response(
           JSON.stringify({ error: error.message, maybeSent: true }),
           {
@@ -455,17 +468,29 @@ export const handler: Handlers = {
         );
       }
 
-      console.error("❌ Secure review submission error:", error);
-      
-      let errorMessage = "Failed to submit review";
-      if (error instanceof Error) {
-        errorMessage = error.message;
+      // Anything else. The error is never logged or answered: its message,
+      // stack and properties can hold a signed transaction, the RPC URL or
+      // configuration. The log gets a stage and a code from a known list.
+      const failure = error instanceof ReviewNotPostedError
+        ? { stage: error.stage, code: error.code }
+        : { stage: "route", code: safeErrorCode(error) };
+
+      // Failed after the review was confirmed onchain: it is posted.
+      if (confirmed) {
+        console.error("❌ Review posted, but the answer failed:", failure);
+        const posted = new ReviewMaybeSentError("confirmed", failure.code);
+        return new Response(
+          JSON.stringify({ error: posted.message, maybeSent: true }),
+          {
+            status: posted.status,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
 
-      return new Response(JSON.stringify({ 
-        error: errorMessage,
-        details: error instanceof Error ? error.stack : String(error)
-      }), {
+      // Failed before anything was sent, or confirmed as reverted.
+      console.error("❌ Review not posted:", failure);
+      return new Response(JSON.stringify({ error: REVIEW_NOT_POSTED_MESSAGE }), {
         status: 500,
         headers: { "Content-Type": "application/json" },
       });

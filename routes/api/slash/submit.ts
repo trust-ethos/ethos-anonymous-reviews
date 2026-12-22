@@ -1,5 +1,5 @@
 import { Handlers } from "$fresh/server.ts";
-import { verifySecureSession, validateCSRFToken, validateAndConsumeNonce, checkRateLimit, validateOrigin, validateReviewContent, isXHandle, isJsonObject, nonTextField } from "../../../utils/security.ts";
+import { verifySecureSession, validateCSRFToken, validateAndConsumeNonce, checkRateLimit, validateOrigin, validateReviewContent, isXHandle, isJsonObject, nonTextField, safeErrorCode } from "../../../utils/security.ts";
 import { sendSlashNotification } from "../../../utils/discord.ts";
 import { getReviewerReputation } from "../../../utils/reputation.ts";
 
@@ -176,10 +176,10 @@ export const handler: Handlers = {
       });
 
     } catch (error) {
-      console.error("❌ Slash request error:", error);
+      // The error is never logged or answered, only a code from a known list.
+      console.error("❌ Slash request failed:", { code: safeErrorCode(error) });
       return new Response(JSON.stringify({ 
-        error: "Internal server error",
-        details: error instanceof Error ? error.message : "Unknown error"
+        error: "Something went wrong on our side. Please try again later."
       }), {
         status: 500,
         headers: { "Content-Type": "application/json" },
