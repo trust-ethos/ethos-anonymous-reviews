@@ -78,6 +78,13 @@ class FakeChain {
   headUnreadable = false;
   nonceUnreadable = false;
   /**
+   * How many blocks the node that answers every numbered read is behind the
+   * one that answers "latest": it has no block newer than head - lag.
+   */
+  lag = 0;
+  /** True when the lagging node answers the pending nonce as well. */
+  pendingFromLaggingNode = false;
+  /**
    * Set to make the nonce read at a numbered block fail; `read` counts those
    * reads from 1.
    */
@@ -138,6 +145,20 @@ class FakeChain {
     return this.reviews.filter((review) =>
       review.author === WALLET && review.account === account
     ).length;
+  }
+
+  /** The wallet's nonce as of `block`: each review it posted since took one. */
+  nonceAt(block: number): number {
+    return this.nonce -
+      this.reviews.filter((review) =>
+        review.author === WALLET && review.block > block
+      ).length;
+  }
+
+  /** Lets `blocks` more blocks be made, with nothing of the wallet's in them. */
+  pass(blocks: number) {
+    this.head += blocks;
+    this.headTimeMs += blocks * this.blockMs;
   }
 
   /** The contract's reviews as of `block`, oldest first, with their ids. */
@@ -202,29 +223,35 @@ class FakeChain {
     return {
       getBlock: (tag: number | "latest") => {
         this.requests.push(["getBlock", tag]);
-        if (this.headUnreadable || tag !== "latest") {
+        if (this.headUnreadable) {
           // Words a node could use; a failed read of "latest" is never
           // taken to mean a block is missing.
           return Promise.reject(new Error("rpc is down: block not found"));
         }
-        return Promise.resolve({
-          number: this.head,
-          timestamp: this.timeOf(this.head),
-        });
+        const number = tag === "latest" ? this.head : tag;
+        // What a node answers for a block number it does not have.
+        if (number > this.head - this.lag) return Promise.resolve(null);
+        return Promise.resolve({ number, timestamp: this.timeOf(number) });
       },
       getTransactionCount: (address: string, tag: number | "pending") => {
         this.requests.push(["getTransactionCount", address, tag]);
         if (this.nonceUnreadable) {
           return Promise.reject(new Error("rpc is down"));
         }
-        if (tag !== "pending") {
-          const broken = this.breakNonce?.(++this.nonceReads);
-          if (broken) return Promise.reject(broken);
-          this.events.push("counted");
+        if (tag === "pending") {
+          return Promise.resolve(
+            this.pendingFromLaggingNode
+              ? this.nonceAt(this.head - this.lag)
+              : this.nonce + this.pending,
+          );
         }
-        return Promise.resolve(
-          tag === "pending" ? this.nonce + this.pending : this.nonce,
-        );
+        const broken = this.breakNonce?.(++this.nonceReads);
+        if (broken) return Promise.reject(broken);
+        if (tag > this.head - this.lag) {
+          return Promise.reject(new Error(`block not found: 0x${tag.toString(16)}`));
+        }
+        this.events.push("counted");
+        return Promise.resolve(this.nonceAt(tag));
       },
       call: async (tx: CallRequest) => {
         this.requests.push(["call", tx]);
@@ -236,7 +263,7 @@ class FakeChain {
           timestamp: this.timeOf(tx.blockTag),
         };
         await networkDelay();
-        if (tx.blockTag > this.head) throw new Error("unknown block");
+        if (tx.blockTag > this.head - this.lag) throw new Error("unknown block");
         const honest = await answerAggregate3(
           tx,
           block,
@@ -1558,8 +1585,8 @@ Deno.test("the caps are named constants in one place and the existing per-review
     assertEquals(world.caps.MAX_REVIEWS_PER_DAY, 25);
     assertEquals(world.caps.CAP_WINDOW_SECONDS, 86_400);
     assertEquals(world.caps.MAX_COUNT_ATTEMPTS, 3);
-    assertEquals(world.caps.MAX_READS_PER_ATTEMPT, 9);
-    assertEquals(world.caps.MAX_COUNT_READS, 27);
+    assertEquals(world.caps.MAX_READS_PER_ATTEMPT, 10);
+    assertEquals(world.caps.MAX_COUNT_READS, 30);
 
     // The same person's fourth submission in five minutes is still refused
     // by the in-memory limit, before anything is asked of the chain.
