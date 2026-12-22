@@ -1,0 +1,57 @@
+# Runs the real daily review count (reserveReviewSlot, utils/review_caps.ts) against Base's public RPC, read-only, and
+# FAILS when it does not work there: the count fails closed, so a node that answers it unreliably means every anonymous
+# review is refused with a 503. Runs when the count, this check or their dependencies change, once a day, and by hand.
+#
+# Nothing here can change anything: no secrets, no key, a read-only token, and the script only reads
+# (scripts/prove_review_count.ts: eth_getBlockByNumber, eth_getTransactionCount, eth_call, and GETs to Blockscout).
+# The table of runs is in the job summary; the verdict and the runs are also notices on the check run.
+name: Live review count
+
+on:
+  pull_request:
+    paths:
+      - utils/review_caps.ts
+      - scripts/prove_review_count.ts
+      - .github/workflows/live-review-count.yml
+      - deno.json
+      - deno.lock
+  push:
+    branches: [main]
+    paths:
+      - utils/review_caps.ts
+      - scripts/prove_review_count.ts
+      - .github/workflows/live-review-count.yml
+      - deno.json
+      - deno.lock
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: live-review-count-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.x
+      # Only what the script needs: the two hosts it reads, the job summary file it appends to, and the environment
+      # (its own PROOF_* settings, GITHUB_ACTIONS and GITHUB_STEP_SUMMARY, and what ethers' libraries read as they load).
+      # No -A, no --allow-run, no --allow-read. A failed proof exits 1 and fails this job.
+      - name: Live read-only proof of the review count
+        run: >-
+          deno run
+          --allow-net=mainnet.base.org,base.blockscout.com
+          --allow-env
+          --allow-write="$GITHUB_STEP_SUMMARY"
+          scripts/prove_review_count.ts
