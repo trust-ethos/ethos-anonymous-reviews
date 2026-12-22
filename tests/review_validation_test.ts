@@ -11,12 +11,22 @@ import {
   assertStringIncludes,
 } from "$std/assert/mod.ts";
 import type { ReviewData } from "../utils/blockchain.ts";
-import { SELF_REVIEW_ERROR } from "../utils/reputation.ts";
+import {
+  sendReviewNotification,
+  sendSimpleDiscordNotification,
+  sendSlashNotification,
+} from "../utils/discord.ts";
+import {
+  isSelfReview,
+  type ReviewParty,
+  SELF_REVIEW_ERROR,
+} from "../utils/reputation.ts";
 import {
   createSecureSession,
   generateCSRFToken,
   MAX_DESCRIPTION_BYTES,
   MAX_TITLE_BYTES,
+  storedDescriptionBytes,
   utf8ByteLength,
   validateReviewContent,
 } from "../utils/security.ts";
@@ -24,17 +34,30 @@ import {
 type Post = (req: Request) => Response | Promise<Response>;
 
 interface EthosRecord {
+  id?: number;
   profileId: number | null;
   score?: number;
   userkeys: string[];
 }
 
-/** What the fake Ethos API knows, by X id or by username. */
-type EthosDirectory = Record<string, EthosRecord>;
+/**
+ * What the fake Ethos API knows, by X id or by username. "down" answers that
+ * lookup with an HTTP 500.
+ */
+type EthosDirectory = Record<string, EthosRecord | "down">;
 
 interface ContractCall {
-  kind: "simulate" | "send";
+  kind: "send";
   args: unknown[];
+}
+
+/** Stands in for the Discord webhook. Nothing is ever sent to it. */
+const FAKE_WEBHOOK = "https://discord.invalid/api/webhooks/1/fake";
+
+interface DiscordPayload {
+  content?: string;
+  embeds?: unknown[];
+  allowed_mentions?: unknown;
 }
 
 // utils/blockchain.ts is loaded inside withFakes, never at the top of this
@@ -45,8 +68,15 @@ type Blockchain = typeof import("../utils/blockchain.ts");
 interface World {
   calls: ContractCall[];
   lookups: string[];
+  /** Every console line the code under test wrote, as text. */
+  logs: string[];
+  /** Every payload posted to the fake Discord webhook. */
+  discord: DiscordPayload[];
   chain: Blockchain;
 }
+
+/** X ids the fake /api/twitter/user fallback knows, by username. */
+type TwitterUsers = Record<string, string | number>;
 
 function randomDigits(): string {
   return String(crypto.getRandomValues(new Uint32Array(2)).join(""));
@@ -64,6 +94,7 @@ function randomSecret(): string {
 async function withFakes<T>(
   directory: EthosDirectory,
   fn: (world: World) => Promise<T>,
+  twitterUsers: TwitterUsers = {},
 ): Promise<T> {
   const real = {
     envGet: Deno.env.get,
@@ -71,11 +102,16 @@ async function withFakes<T>(
     setTimeout: globalThis.setTimeout,
     log: console.log,
     error: console.error,
+    warn: console.warn,
+    info: console.info,
+    debug: console.debug,
   };
   const env: Record<string, string> = {
     SESSION_SECRET: randomSecret(),
     // Never used to sign: reviewChain.connect is replaced below.
     MAINNET_PRIVATE_KEY: randomSecret(),
+    DISCORD_WEBHOOK_URL: FAKE_WEBHOOK,
+    ENABLE_DISCORD_NOTIFICATIONS: "true",
   };
 
   Deno.env.get = (key: string) => env[key];
@@ -88,9 +124,18 @@ async function withFakes<T>(
   }
   const { reviewChain } = chain;
   const realConnect = reviewChain.connect;
-  const world: World = { calls: [], lookups: [], chain };
-  console.log = () => {};
-  console.error = () => {};
+  const world: World = { calls: [], lookups: [], logs: [], discord: [], chain };
+  const capture = (...args: unknown[]) => {
+    world.logs.push(
+      args.map((arg) => typeof arg === "string" ? arg : Deno.inspect(arg))
+        .join(" "),
+    );
+  };
+  console.log = capture;
+  console.error = capture;
+  console.warn = capture;
+  console.info = capture;
+  console.debug = capture;
   // The CSRF and nonce stores schedule hour-long clean-ups; skip them.
   globalThis.setTimeout = (() => 0) as unknown as typeof setTimeout;
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
@@ -99,7 +144,22 @@ async function withFakes<T>(
     if (url === "https://api.ethos.network/api/v2/users/by/x") {
       const [key] = JSON.parse(String(init?.body)).accountIdsOrUsernames;
       const record = directory[key];
+      if (record === "down") {
+        return Promise.resolve(new Response("down", { status: 500 }));
+      }
       return Promise.resolve(Response.json(record ? [record] : []));
+    }
+    if (url.startsWith("https://api.ethos.network/api/twitter/user?")) {
+      const id = twitterUsers[new URL(url).searchParams.get("username") ?? ""];
+      return Promise.resolve(
+        id === undefined
+          ? Response.json({ ok: false }, { status: 404 })
+          : Response.json({ ok: true, data: { id } }),
+      );
+    }
+    if (url === FAKE_WEBHOOK) {
+      world.discord.push(JSON.parse(String(init?.body)));
+      return Promise.resolve(new Response(null, { status: 204 }));
     }
     return Promise.reject(new Error(`unexpected request to ${url}`));
   }) as typeof fetch;
@@ -111,10 +171,6 @@ async function withFakes<T>(
       wait: () =>
         Promise.resolve({ confirmations: 3, hash: "0xfake", logs: [] }),
     });
-  };
-  addReview.staticCall = (...args: unknown[]) => {
-    world.calls.push({ kind: "simulate", args });
-    return Promise.resolve();
   };
   reviewChain.connect = () =>
     ({ addReview, interface: { fragments: [] } }) as unknown as ReturnType<
@@ -130,16 +186,25 @@ async function withFakes<T>(
     reviewChain.connect = realConnect;
     console.log = real.log;
     console.error = real.error;
+    console.warn = real.warn;
+    console.info = real.info;
+    console.debug = real.debug;
   }
 }
 
+// reviewerXId is a string in every real session. A number is accepted here
+// to show the self-review check does not depend on that.
 async function signedInRequest(
   path: string,
-  reviewerXId: string,
+  reviewerXId: string | number,
   body: unknown,
 ): Promise<Request> {
   const cookie = await createSecureSession({
-    user: { id: reviewerXId, name: "Reviewer", username: "reviewer_handle" },
+    user: {
+      id: reviewerXId as string,
+      name: "Signed In Name",
+      username: "reviewer_handle",
+    },
     expiresAt: Date.now() + 60_000,
   });
   return new Request(`http://localhost:8000${path}`, {
@@ -166,7 +231,7 @@ function reviewBody(overrides: Record<string, unknown> = {}) {
   };
 }
 
-async function postReview(reviewerXId: string, body: unknown) {
+async function postReview(reviewerXId: string | number, body: unknown) {
   const { handler } = await import("../routes/api/reviews/submit.ts");
   const response = await (handler as { POST: Post }).POST(
     await signedInRequest("/api/reviews/submit", reviewerXId, body),
@@ -188,11 +253,13 @@ function people() {
   const targetXId = randomDigits();
   const directory: EthosDirectory = {
     [reviewerXId]: {
+      id: 11,
       profileId: 101,
       score: 1800,
       userkeys: [`service:x.com:${reviewerXId}`],
     },
     target_handle: {
+      id: 22,
       profileId: 202,
       score: 1500,
       userkeys: [`service:x.com:${targetXId}`],
@@ -217,6 +284,7 @@ Deno.test("a review of another X account on the reviewer's own profile gets a 40
   const { reviewerXId, directory } = people();
   // A second X account: its own id, the reviewer's Ethos profile.
   directory.target_handle = {
+    id: 22,
     profileId: 101,
     score: 1800,
     userkeys: [`service:x.com:${randomDigits()}`],
@@ -233,6 +301,7 @@ Deno.test("a review of another X account on the reviewer's own profile gets a 40
 Deno.test("a target record that lists the reviewer's X id gets a 403 even without a profile id", async () => {
   const { reviewerXId, directory } = people();
   directory.target_handle = {
+    id: 22,
     profileId: null,
     userkeys: [
       `service:x.com:${randomDigits()}`,
@@ -274,7 +343,7 @@ Deno.test("a profile id in the request body changes nothing", async () => {
   });
 });
 
-Deno.test("a review of someone else goes through with the explicit gas limit", async () => {
+Deno.test("a review of someone else goes through, sent once with no fixed gas limit", async () => {
   const { reviewerXId, targetXId, directory } = people();
 
   await withFakes(directory, async (world) => {
@@ -282,20 +351,22 @@ Deno.test("a review of someone else goes through with the explicit gas limit", a
     assertEquals(result.status, 200);
     assertEquals(result.body.success, true);
 
-    // Simulated first, then sent once, both with the same bounded limit.
-    assertEquals(world.calls.map((call) => call.kind), ["simulate", "send"]);
-    for (const call of world.calls) {
-      assertEquals(call.args.length, 7);
-      assertEquals(call.args[3], "A fair title");
-      assertEquals(call.args[5], { account: targetXId, service: "x.com" });
-      assertEquals(call.args[6], { gasLimit: world.chain.REVIEW_GAS_LIMIT });
-    }
+    // The six addReview arguments and nothing after them: no gas override,
+    // so the wallet estimates gas for the call itself.
+    assertEquals(world.calls.length, 1);
+    assertEquals(world.calls[0].args.length, 6);
+    assertEquals(world.calls[0].args[3], "A fair title");
+    assertEquals(world.calls[0].args[5], {
+      account: targetXId,
+      service: "x.com",
+    });
   });
 });
 
 Deno.test("a target with no Ethos profile can still be reviewed", async () => {
   const { reviewerXId, targetXId, directory } = people();
   directory.target_handle = {
+    id: 22,
     profileId: null,
     userkeys: [`service:x.com:${targetXId}`],
   };
@@ -303,11 +374,12 @@ Deno.test("a target with no Ethos profile can still be reviewed", async () => {
   await withFakes(directory, async (world) => {
     const result = await postReview(reviewerXId, reviewBody());
     assertEquals(result.status, 200);
-    assertEquals(world.calls.length, 2);
+    assertEquals(world.calls.length, 1);
   });
 
   // Neither side has a profile id: two missing ids are not a match.
   directory[reviewerXId] = {
+    id: 11,
     profileId: null,
     score: 1800,
     userkeys: [`service:x.com:${reviewerXId}`],
@@ -315,7 +387,18 @@ Deno.test("a target with no Ethos profile can still be reviewed", async () => {
   await withFakes(directory, async (world) => {
     const result = await postReview(reviewerXId, reviewBody());
     assertEquals(result.status, 200);
-    assertEquals(world.calls.length, 2);
+    assertEquals(world.calls.length, 1);
+  });
+
+  // Nor is a target record with no Ethos user id at all.
+  directory.target_handle = {
+    profileId: null,
+    userkeys: [`service:x.com:${targetXId}`],
+  };
+  await withFakes(directory, async (world) => {
+    const result = await postReview(reviewerXId, reviewBody());
+    assertEquals(result.status, 200);
+    assertEquals(world.calls.length, 1);
   });
 });
 
@@ -325,8 +408,16 @@ const NOT_TEXT: [string, unknown][] = [
   ["a number", 12345],
 ];
 
-Deno.test("title or description that is not a string gets a 400 on the review route", async () => {
-  for (const field of ["title", "description"]) {
+const TEXT_FIELDS = [
+  "title",
+  "description",
+  "profileUsername",
+  "csrfToken",
+  "requestNonce",
+];
+
+Deno.test("a text field that is not a string gets a 400 on the review route", async () => {
+  for (const field of TEXT_FIELDS) {
     for (const [label, value] of NOT_TEXT) {
       const { reviewerXId, directory } = people();
       await withFakes(directory, async (world) => {
@@ -335,23 +426,25 @@ Deno.test("title or description that is not a string gets a 400 on the review ro
           reviewBody({ [field]: value }),
         );
         assertEquals(result.status, 400, `${field} as ${label}`);
+        assertStringIncludes(result.body.error, "must be strings");
         assertEquals(world.calls, [], `${field} as ${label}`);
       });
     }
   }
 });
 
-Deno.test("title or description that is not a string gets a 400 on the slash route", async () => {
-  for (const field of ["title", "description"]) {
+Deno.test("a text field that is not a string gets a 400 on the slash route", async () => {
+  for (const field of TEXT_FIELDS) {
     for (const [label, value] of NOT_TEXT) {
       const { reviewerXId, directory } = people();
-      await withFakes(directory, async () => {
+      await withFakes(directory, async (world) => {
         const result = await postSlash(
           reviewerXId,
           reviewBody({ [field]: value }),
         );
         assertEquals(result.status, 400, `${field} as ${label}`);
         assertStringIncludes(result.body.error, "must be strings");
+        assertEquals(world.discord, [], `${field} as ${label}`);
       });
     }
   }
@@ -408,6 +501,11 @@ Deno.test("submitReview refuses non-string or oversized input before signing", a
     ["description over 2000 characters", { description: "a".repeat(2001) }],
     // Within 2000 characters, but far larger once stored.
     ["description over the byte cap", { description: "\u0001".repeat(2000) }],
+    // 2000 characters of 3-byte text, one of which is stored as 6 bytes.
+    ["multi-byte description over the byte cap", {
+      description: "评".repeat(1999) + "\u0001",
+    }],
+    ["multi-byte title over the cap", { comment: "评".repeat(201) }],
     ["unpaired surrogate", { comment: "\ud83d" }],
     ["number account id", { subjectXAccountId: 12345 }],
     ["oversized account id", { subjectXAccountId: "1".repeat(65) }],
@@ -429,7 +527,7 @@ Deno.test("submitReview refuses non-string or oversized input before signing", a
   });
 });
 
-Deno.test("a 2000-character review in non-Latin text or emoji is accepted and fits the gas limit", async () => {
+Deno.test("a 2000-character review in non-Latin text or emoji is accepted and sent once", async () => {
   const fullLength: [string, string, string][] = [
     ["Chinese", "评".repeat(200), "这是一条很长的评价。".repeat(200)],
     ["Arabic", "م".repeat(200), "مراجعة ".repeat(285) + "نعم!!"],
@@ -448,29 +546,22 @@ Deno.test("a 2000-character review in non-Latin text or emoji is accepted and fi
     assertEquals(validateReviewContent(comment, description), { valid: true });
 
     await withFakes({}, async (world) => {
-      const {
-        estimateReviewGas,
-        MAX_METADATA_BYTES,
-        REVIEW_GAS_LIMIT,
-        submitReview,
-      } = world.chain;
+      const { MAX_METADATA_BYTES, submitReview } = world.chain;
       const subjectXAccountId = randomDigits();
       await submitReview(
         reviewData({ comment, description, subjectXAccountId }),
       );
 
-      const sent = world.calls.find((call) => call.kind === "send");
-      assert(sent, `${label} is sent`);
-      const [, , , sentComment, metadata, , overrides] = sent.args as [
+      assertEquals(world.calls.length, 1, `${label} is sent once`);
+      const sent = world.calls[0];
+      assertEquals(sent.args.length, 6, "no gas override");
+      const [, , , sentComment, metadata] = sent.args as [
         number,
         string,
         string,
         string,
         string,
-        unknown,
-        { gasLimit: number },
       ];
-      assertEquals(overrides, { gasLimit: REVIEW_GAS_LIMIT });
       assertEquals(sentComment, comment);
       assert(JSON.parse(metadata).description.endsWith(description), label);
 
@@ -478,30 +569,423 @@ Deno.test("a 2000-character review in non-Latin text or emoji is accepted and fi
       const metadataBytes = utf8ByteLength(metadata);
       assert(commentBytes <= MAX_TITLE_BYTES, label);
       assert(metadataBytes <= MAX_METADATA_BYTES, label);
-      // The cost of this review, with a quarter to spare, is within the limit.
-      const gas = estimateReviewGas(
-        commentBytes,
-        metadataBytes,
-        utf8ByteLength(subjectXAccountId),
-      );
-      assert(gas * 1.25 <= REVIEW_GAS_LIMIT, `${label}: ${gas} gas`);
     });
   }
 });
 
-Deno.test("the gas limit is the largest review allowed plus headroom", async () => {
-  // 2000 characters of 3 bytes each, the most a description can be.
-  assertEquals(MAX_DESCRIPTION_BYTES, 6000);
-  assertEquals(MAX_TITLE_BYTES, 600);
-  await withFakes({}, ({ chain }) => {
-    const largest = chain.estimateReviewGas(
-      MAX_TITLE_BYTES,
-      chain.MAX_METADATA_BYTES,
-      chain.MAX_ACCOUNT_BYTES,
+
+// ---------------------------------------------------------------------------
+// Ways around the self-review check
+// ---------------------------------------------------------------------------
+
+/** One way of reviewing yourself, and the Ethos records that make it so. */
+interface SelfReviewCase {
+  name: string;
+  reviewerXId: string | number;
+  directory: EthosDirectory;
+  twitterUsers?: TwitterUsers;
+}
+
+function selfReviewCases(): SelfReviewCase[] {
+  const cases: SelfReviewCase[] = [];
+
+  {
+    // The session carries the X id as a number, the target's record as text.
+    const xId = 4815162342;
+    cases.push({
+      name: "same X id, number against string",
+      reviewerXId: xId,
+      directory: {
+        [String(xId)]: { id: 11, profileId: null, score: 1800, userkeys: [] },
+        target_handle: {
+          id: 22,
+          profileId: null,
+          userkeys: [`service:x.com:${xId}`],
+        },
+      },
+    });
+  }
+
+  {
+    // One Ethos record with two X accounts. Signed in with the second; the
+    // target resolves to the first, so the two X ids differ.
+    const first = randomDigits();
+    const second = randomDigits();
+    const record: EthosRecord = {
+      id: 11,
+      profileId: null,
+      score: 1800,
+      userkeys: [`service:x.com:${first}`, `service:x.com:${second}`],
+    };
+    cases.push({
+      name: "a second linked X account",
+      reviewerXId: second,
+      directory: { [second]: record, target_handle: record },
+    });
+  }
+
+  {
+    // Nothing in common but the Ethos user id.
+    const reviewerXId = randomDigits();
+    cases.push({
+      name: "same Ethos user id",
+      reviewerXId,
+      directory: {
+        [reviewerXId]: {
+          id: 11,
+          profileId: null,
+          score: 1800,
+          userkeys: [`service:x.com:${reviewerXId}`],
+        },
+        target_handle: {
+          id: 11,
+          profileId: null,
+          userkeys: [`service:x.com:${randomDigits()}`],
+        },
+      },
+    });
+  }
+
+  {
+    // Nothing in common but the Ethos profile id.
+    const reviewerXId = randomDigits();
+    cases.push({
+      name: "same profileId",
+      reviewerXId,
+      directory: {
+        [reviewerXId]: {
+          id: 11,
+          profileId: 101,
+          score: 1800,
+          userkeys: [`service:x.com:${reviewerXId}`],
+        },
+        target_handle: {
+          id: 22,
+          profileId: 101,
+          userkeys: [`service:x.com:${randomDigits()}`],
+        },
+      },
+    });
+  }
+
+  {
+    // The target's record lists no X account, so its X id comes from
+    // /api/twitter/user, here as a JSON number. It is the reviewer's own.
+    const xId = 3141592653;
+    cases.push({
+      name: "the /api/twitter/user fallback, same X id",
+      reviewerXId: String(xId),
+      directory: {
+        [String(xId)]: { id: 11, profileId: null, score: 1800, userkeys: [] },
+        target_handle: { id: 22, profileId: null, userkeys: ["address:0xabc"] },
+      },
+      twitterUsers: { target_handle: xId },
+    });
+  }
+
+  {
+    // Same fallback, a different X id, but the same Ethos user.
+    const reviewerXId = randomDigits();
+    cases.push({
+      name: "the /api/twitter/user fallback, same Ethos user id",
+      reviewerXId,
+      directory: {
+        [reviewerXId]: {
+          id: 11,
+          profileId: null,
+          score: 1800,
+          userkeys: [`service:x.com:${reviewerXId}`],
+        },
+        target_handle: { id: 11, profileId: null, userkeys: ["address:0xabc"] },
+      },
+      twitterUsers: { target_handle: randomDigits() },
+    });
+  }
+
+  return cases;
+}
+
+Deno.test("every way of reviewing yourself gets a 403 and never reaches the wallet", async () => {
+  for (const { name, reviewerXId, directory, twitterUsers } of selfReviewCases()) {
+    await withFakes(directory, async (world) => {
+      const result = await postReview(reviewerXId, reviewBody());
+      assertEquals(result.status, 403, name);
+      assertEquals(result.body, { error: SELF_REVIEW_ERROR }, name);
+      assertEquals(world.calls, [], name);
+      assertEquals(world.discord, [], name);
+    }, twitterUsers);
+  }
+});
+
+Deno.test("the /api/twitter/user fallback still reviews someone else", async () => {
+  const { reviewerXId, directory } = people();
+  const targetXId = 2718281828;
+  directory.target_handle = {
+    id: 22,
+    profileId: null,
+    userkeys: ["address:0xabc"],
+  };
+
+  await withFakes(directory, async (world) => {
+    const result = await postReview(reviewerXId, reviewBody());
+    assertEquals(result.status, 200);
+    assertEquals(world.calls.length, 1);
+    assertEquals(world.calls[0].args[5], {
+      account: String(targetXId),
+      service: "x.com",
+    });
+  }, { target_handle: targetXId });
+});
+
+Deno.test("isSelfReview compares X ids as text and never matches two missing ids", () => {
+  const party = (overrides: Partial<ReviewParty> = {}): ReviewParty => ({
+    xAccountId: "",
+    userId: null,
+    profileId: null,
+    xAccountIds: [],
+    ...overrides,
+  });
+  const asNumber = (id: number) => id as unknown as string;
+
+  assert(isSelfReview(party({ xAccountId: asNumber(123) }), party({ xAccountId: "123" })));
+  assert(isSelfReview(party({ xAccountId: "123" }), party({ xAccountId: asNumber(123) })));
+  assert(isSelfReview(party({ xAccountId: asNumber(123) }), party({ xAccountId: "9", xAccountIds: ["8", "123"] })));
+  assert(isSelfReview(party({ xAccountId: "1", userId: 5 }), party({ xAccountId: "2", userId: 5 })));
+  assert(isSelfReview(party({ xAccountId: "1", profileId: 5 }), party({ xAccountId: "2", profileId: 5 })));
+
+  // Missing ids on both sides are not the same person.
+  assert(!isSelfReview(party({ xAccountId: "1" }), party({ xAccountId: "2" })));
+  assert(!isSelfReview(party(), party()));
+  // A user id is not a profile id.
+  assert(!isSelfReview(party({ xAccountId: "1", userId: 5 }), party({ xAccountId: "2", profileId: 5 })));
+});
+
+Deno.test("a reviewer whose identity cannot be established is refused before the target is looked up", async () => {
+  const xId = () => randomDigits();
+  const unknown: [string, (id: string) => EthosDirectory][] = [
+    ["the Ethos lookup fails", (id) => ({ [id]: "down" })],
+    ["Ethos has no record", () => ({})],
+    ["the record has no Ethos user id", (id) => ({
+      [id]: { profileId: 101, score: 1800, userkeys: [`service:x.com:${id}`] },
+    })],
+  ];
+
+  for (const [label, reviewerRecord] of unknown) {
+    const reviewerXId = xId();
+    const directory: EthosDirectory = {
+      ...people().directory,
+      ...reviewerRecord(reviewerXId),
+    };
+    await withFakes(directory, async (world) => {
+      const review = await postReview(reviewerXId, reviewBody());
+      assertEquals(review.status, 403, label);
+      assertEquals(review.body, { error: "Reputation requirement not met" });
+      const slash = await postSlash(reviewerXId, reviewBody());
+      assertEquals(slash.status, 403, label);
+      assertEquals(world.calls, [], label);
+      assertEquals(world.discord, [], label);
+      // One lookup each, for the reviewer. The target is never looked up.
+      assertEquals(world.lookups.length, 2, label);
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// A self-review refusal leaves nothing in the logs
+// ---------------------------------------------------------------------------
+
+/** Log lines with every id blanked, to compare two requests line by line. */
+function shape(lines: string[]): string[] {
+  return lines.map((line) => line.replace(/\d{3,}/g, "#"));
+}
+
+Deno.test("a self-review refusal writes no log line of its own and none naming the reviewer", async () => {
+  // What an ordinary review of the same handle logs, for comparison. The
+  // target's record has two X accounts so both requests log the same shapes.
+  const ordinary = people();
+  ordinary.directory.target_handle = {
+    id: 22,
+    profileId: 202,
+    userkeys: [
+      `service:x.com:${ordinary.targetXId}`,
+      `service:x.com:${randomDigits()}`,
+    ],
+  };
+  const ordinaryLogs = await withFakes(ordinary.directory, async (world) => {
+    assertEquals(
+      (await postReview(ordinary.reviewerXId, reviewBody())).status,
+      200,
     );
-    assertEquals(chain.REVIEW_GAS_LIMIT, 6_800_000);
-    assert(largest * 1.25 <= chain.REVIEW_GAS_LIMIT);
-    assert(chain.REVIEW_GAS_LIMIT < largest * 1.3, "bounded, not open-ended");
-    return Promise.resolve();
+    return shape(world.logs);
+  });
+
+  // Signed in with the second of two linked X accounts, reviewing the first.
+  const first = randomDigits();
+  const second = randomDigits();
+  const record: EthosRecord = {
+    id: 7770001,
+    profileId: 8880002,
+    score: 1800,
+    userkeys: [`service:x.com:${first}`, `service:x.com:${second}`],
+  };
+  await withFakes({ [second]: record, target_handle: record }, async (world) => {
+    const result = await postReview(second, reviewBody());
+    assertEquals(result.status, 403);
+    assertEquals(result.body, { error: SELF_REVIEW_ERROR });
+
+    // The request logged exactly what an ordinary review logs up to the
+    // check, then stopped: the refusal added no line.
+    const logged = shape(world.logs);
+    assert(logged.length > 0 && logged.length < ordinaryLogs.length);
+    assertEquals(logged, ordinaryLogs.slice(0, logged.length));
+
+    // And no line names the signed-in person or carries one of their ids.
+    const reviewer = [
+      second,
+      "reviewer_handle",
+      "Signed In Name",
+      String(record.id),
+      String(record.profileId),
+    ];
+    for (const line of world.logs) {
+      for (const secret of reviewer) {
+        assert(!line.includes(secret), `a log line contains ${secret}`);
+      }
+      assert(!/self|yourself|own (x|ethos|profile|account)/i.test(line), line);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Size limits in bytes
+// ---------------------------------------------------------------------------
+
+Deno.test("validateReviewContent refuses multi-byte text over the byte cap and accepts text at it", () => {
+  // Exactly at the caps: 200 and 2000 characters of 3 bytes each.
+  const title = "评".repeat(200);
+  const description = "评".repeat(2000);
+  assertEquals(utf8ByteLength(title), MAX_TITLE_BYTES);
+  assertEquals(storedDescriptionBytes(description), MAX_DESCRIPTION_BYTES);
+  assertEquals(validateReviewContent(title, description), { valid: true });
+
+  // Still 2000 characters, but 3 bytes over once stored.
+  const over = "评".repeat(1999) + "\u0001";
+  assertEquals(over.length, 2000);
+  assertEquals(storedDescriptionBytes(over), MAX_DESCRIPTION_BYTES + 3);
+  assertEquals(validateReviewContent(title, over).valid, false);
+
+  assertEquals(validateReviewContent("评".repeat(201), "fine").valid, false);
+});
+
+// ---------------------------------------------------------------------------
+// Slash requests and Discord
+// ---------------------------------------------------------------------------
+
+const NOT_A_HANDLE: [string, string][] = [
+  ["spaces", "two words"],
+  ["a newline", "handle\nNew line of text"],
+  ["a link", "https://example.com/free"],
+  ["a bare domain", "example.com"],
+  ["@everyone", "@everyone"],
+  ["@here after a handle", "handle @here"],
+  ["a role mention", "<@&123456>"],
+  ["a leading @", "@target_handle"],
+  ["more than 15 characters", "a".repeat(16)],
+  ["markdown", "**bold**"],
+];
+
+Deno.test("a target that is not an X handle gets a 400 on the review route", async () => {
+  for (const [label, profileUsername] of NOT_A_HANDLE) {
+    const { reviewerXId, directory } = people();
+    await withFakes(directory, async (world) => {
+      const result = await postReview(
+        reviewerXId,
+        reviewBody({ profileUsername }),
+      );
+      assertEquals(result.status, 400, label);
+      assertEquals(result.body, { error: "Invalid profile username" }, label);
+      assertEquals(world.calls, [], label);
+      // Only the reviewer's own lookup: the text is never sent anywhere.
+      assertEquals(world.lookups.length, 1, label);
+      for (const line of world.logs) {
+        assert(!line.includes(profileUsername), `${label} is not logged`);
+      }
+    });
+  }
+});
+
+Deno.test("a target that is not an X handle gets a 400 on the slash route and nothing goes to Discord", async () => {
+  for (const [label, profileUsername] of NOT_A_HANDLE) {
+    const { reviewerXId, directory } = people();
+    await withFakes(directory, async (world) => {
+      const result = await postSlash(
+        reviewerXId,
+        reviewBody({ profileUsername }),
+      );
+      assertEquals(result.status, 400, label);
+      assertEquals(result.body, { error: "Invalid profile username" }, label);
+      assertEquals(world.discord, [], label);
+      assertEquals(world.lookups, [], label);
+    });
+  }
+});
+
+Deno.test("a slash request for a normal handle reaches Discord and pings nobody", async () => {
+  for (const handle of ["target_handle", "VitalikButerin", "a", "x_15_chars_long"]) {
+    const { reviewerXId, directory } = people();
+    await withFakes(directory, async (world) => {
+      const result = await postSlash(
+        reviewerXId,
+        reviewBody({
+          profileUsername: handle,
+          title: "@everyone look",
+          description: "Details for <@&123456> and @here.",
+        }),
+      );
+      assertEquals(result.status, 200, handle);
+      assertEquals(world.discord.length, 1, handle);
+      const [payload] = world.discord;
+      assertEquals(payload.allowed_mentions, { parse: [] });
+      assertEquals(
+        payload.content,
+        `🔥 **New Slash Request for @${handle}**\n\nhttps://app.ethos.network/profile/x/${handle}`,
+      );
+    });
+  }
+});
+
+Deno.test("every Discord webhook message carries allowed_mentions with an empty parse list", async () => {
+  await withFakes({}, async (world) => {
+    await sendSimpleDiscordNotification(
+      "https://app.ethos.network/activity/review/1",
+    );
+    await sendReviewNotification({
+      sentiment: "positive",
+      title: "A fair title",
+      description: "A fair description.",
+      reviewerReputationLevel: "reputable",
+      targetUsername: "target_handle",
+      transactionHash: "0xfake",
+    });
+    await sendSlashNotification({
+      title: "A fair title",
+      description: "A fair description.",
+      reviewerReputationLevel: "reputable",
+      targetUsername: "target_handle",
+    });
+    assertEquals(world.discord.length, 3);
+    for (const payload of world.discord) {
+      assertEquals(payload.allowed_mentions, { parse: [] });
+    }
+
+    // Called directly with text that is not a handle, nothing is sent.
+    const sent = await sendSlashNotification({
+      title: "A fair title",
+      description: "A fair description.",
+      reviewerReputationLevel: "reputable",
+      targetUsername: "@everyone https://example.com",
+    });
+    assertEquals(sent, false);
+    assertEquals(world.discord.length, 3);
   });
 });

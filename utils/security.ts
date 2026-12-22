@@ -269,8 +269,9 @@ export const MAX_TITLE_CHARS = 200;
 export const MAX_DESCRIPTION_CHARS = 2000;
 // UTF-8 needs at most 3 bytes per character counted by .length, so these caps
 // accept every title and description within the character limits, in any
-// script and with emoji. They are the sizes the onchain gas limit is derived
-// from (utils/blockchain.ts).
+// script and with emoji. They bound what a review can put onchain; the same
+// check runs again in submitReview (utils/blockchain.ts) before anything is
+// sent.
 export const MAX_TITLE_BYTES = MAX_TITLE_CHARS * 3;
 export const MAX_DESCRIPTION_BYTES = MAX_DESCRIPTION_CHARS * 3;
 
@@ -297,6 +298,15 @@ export function nonTextField(
     }
   }
   return null;
+}
+
+// An X handle as the profile search returns it: letters, digits and
+// underscores, 15 at most. Nothing else may be used as a review or slash
+// target, since the handle is put into URLs, logs and Discord messages.
+const X_HANDLE = /^[A-Za-z0-9_]{1,15}$/;
+
+export function isXHandle(value: unknown): value is string {
+  return typeof value === "string" && X_HANDLE.test(value);
 }
 
 export function isJsonObject(value: unknown): value is Record<string, unknown> {

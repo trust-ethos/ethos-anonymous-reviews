@@ -14,6 +14,7 @@ export type ReviewerReputation =
     ok: true;
     score: number;
     level: ReputationLevel;
+    userId: number; // the reviewer's Ethos user id
     profileId: number | null;
     xAccountIds: string[];
   }
@@ -78,10 +79,18 @@ export async function getReviewerReputation(
     return { ok: false, reason: `Score is below ${MIN_SCORE}` };
   }
 
+  // Without the reviewer's own Ethos user id there is nothing to compare a
+  // review target against, so the reviewer is refused.
+  const userId = toEthosId((data[0] as { id?: unknown })?.id);
+  if (userId === null) {
+    return { ok: false, reason: "Ethos record has no user id" };
+  }
+
   return {
     ok: true,
     score,
     level,
+    userId,
     profileId: toProfileId((data[0] as { profileId?: unknown })?.profileId),
     xAccountIds: linkedXAccountIds(
       (data[0] as { userkeys?: unknown })?.userkeys,
@@ -91,13 +100,16 @@ export async function getReviewerReputation(
 
 const X_USERKEY_PREFIX = "service:x.com:";
 
-// An Ethos profile id from an Ethos API user record, or null when the record
-// has none (an X account that has not joined Ethos).
-export function toProfileId(value: unknown): number | null {
+// An id from an Ethos API user record, or null when the record has none.
+export function toEthosId(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value > 0
     ? value
     : null;
 }
+
+// An Ethos profile id from an Ethos API user record, or null when the record
+// has none (an X account that has not joined Ethos).
+export const toProfileId = toEthosId;
 
 // The X account ids listed in an Ethos API user record's userkeys.
 export function linkedXAccountIds(userkeys: unknown): string[] {
@@ -111,22 +123,35 @@ export function linkedXAccountIds(userkeys: unknown): string[] {
 
 export interface ReviewParty {
   xAccountId: string; // the signed-in reviewer's X id, or the target's
+  userId: number | null; // Ethos user id, from the server's own lookup
   profileId: number | null; // from the server's own Ethos API lookup
-  xAccountIds: string[]; // other X ids on the same Ethos record
+  xAccountIds: string[]; // every X id on the same Ethos record
 }
 
 export const SELF_REVIEW_ERROR = "You cannot leave a review for yourself.";
 
-// True when the target is the reviewer's own X account or sits on the
-// reviewer's own Ethos profile. Two records without a profile are different
-// people unless their X ids say otherwise.
+// An X id as text, so 123 and "123" are the same account. Anything that is
+// not an id becomes "", which never matches.
+function xIdText(id: unknown): string {
+  return typeof id === "string" || typeof id === "number" ? String(id) : "";
+}
+
+// True when the target is the reviewer: the same X account, any X account
+// linked to the same Ethos record, the same Ethos user or the same Ethos
+// profile. A missing id on either side is never a match, so two people
+// without a profile are different people unless another id says otherwise.
 export function isSelfReview(
   reviewer: ReviewParty,
   target: ReviewParty,
 ): boolean {
-  const reviewerIds = new Set([reviewer.xAccountId, ...reviewer.xAccountIds]);
-  const targetIds = [target.xAccountId, ...target.xAccountIds];
+  const reviewerIds = new Set(
+    [reviewer.xAccountId, ...reviewer.xAccountIds].map(xIdText),
+  );
+  const targetIds = [target.xAccountId, ...target.xAccountIds].map(xIdText);
   if (targetIds.some((id) => id !== "" && reviewerIds.has(id))) {
+    return true;
+  }
+  if (reviewer.userId !== null && reviewer.userId === target.userId) {
     return true;
   }
   return reviewer.profileId !== null && reviewer.profileId === target.profileId;
