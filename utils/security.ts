@@ -301,9 +301,12 @@ export function nonTextField(
 }
 
 // An X handle as the profile search returns it: letters, digits and
-// underscores, 15 at most. Nothing else may be used as a review or slash
-// target, since the handle is put into URLs, logs and Discord messages.
-const X_HANDLE = /^[A-Za-z0-9_]{1,15}$/;
+// underscores, 20 at most. X states 15, but Ethos stores usernames of up to
+// 20 and the form sends the stored one, so this is Ethos's own rule
+// (isTwitterUsernameValid in trust-ethos/ethos). Nothing else may be used as
+// a review or slash target, since the handle is put into URLs, logs and
+// Discord messages.
+const X_HANDLE = /^[A-Za-z0-9_]{1,20}$/;
 
 export function isXHandle(value: unknown): value is string {
   return typeof value === "string" && X_HANDLE.test(value);

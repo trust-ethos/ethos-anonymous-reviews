@@ -47,7 +47,7 @@ interface EthosRecord {
 type EthosDirectory = Record<string, EthosRecord | "down">;
 
 interface ContractCall {
-  kind: "send";
+  kind: "simulate" | "send";
   args: unknown[];
 }
 
@@ -72,6 +72,8 @@ interface World {
   logs: string[];
   /** Every payload posted to the fake Discord webhook. */
   discord: DiscordPayload[];
+  /** Set to make the simulated addReview call fail with this error. */
+  simulationError?: Error;
   chain: Blockchain;
 }
 
@@ -171,6 +173,12 @@ async function withFakes<T>(
       wait: () =>
         Promise.resolve({ confirmations: 3, hash: "0xfake", logs: [] }),
     });
+  };
+  addReview.staticCall = (...args: unknown[]) => {
+    world.calls.push({ kind: "simulate", args });
+    return world.simulationError
+      ? Promise.reject(world.simulationError)
+      : Promise.resolve();
   };
   reviewChain.connect = () =>
     ({ addReview, interface: { fragments: [] } }) as unknown as ReturnType<
@@ -343,7 +351,7 @@ Deno.test("a profile id in the request body changes nothing", async () => {
   });
 });
 
-Deno.test("a review of someone else goes through, sent once with no fixed gas limit", async () => {
+Deno.test("a review of someone else goes through with the explicit gas limit", async () => {
   const { reviewerXId, targetXId, directory } = people();
 
   await withFakes(directory, async (world) => {
@@ -351,15 +359,41 @@ Deno.test("a review of someone else goes through, sent once with no fixed gas li
     assertEquals(result.status, 200);
     assertEquals(result.body.success, true);
 
-    // The six addReview arguments and nothing after them: no gas override,
-    // so the wallet estimates gas for the call itself.
-    assertEquals(world.calls.length, 1);
-    assertEquals(world.calls[0].args.length, 6);
-    assertEquals(world.calls[0].args[3], "A fair title");
-    assertEquals(world.calls[0].args[5], {
-      account: targetXId,
-      service: "x.com",
+    // Simulated first, then sent once, both with the same bounded limit.
+    assertEquals(world.calls.map((call) => call.kind), ["simulate", "send"]);
+    for (const call of world.calls) {
+      assertEquals(call.args.length, 7);
+      assertEquals(call.args[3], "A fair title");
+      assertEquals(call.args[5], { account: targetXId, service: "x.com" });
+      assertEquals(call.args[6], { gasLimit: world.chain.REVIEW_GAS_LIMIT });
+    }
+  });
+});
+
+Deno.test("a review whose simulation fails is never sent", async () => {
+  const { reviewerXId, directory } = people();
+
+  await withFakes(directory, async (world) => {
+    world.simulationError = new Error("execution reverted");
+    const result = await postReview(reviewerXId, reviewBody());
+    assertEquals(result.status, 500);
+    assert(!result.body.success);
+
+    // The simulation ran, with the limit, and nothing was sent after it.
+    assertEquals(world.calls.map((call) => call.kind), ["simulate"]);
+    assertEquals(world.calls[0].args[6], {
+      gasLimit: world.chain.REVIEW_GAS_LIMIT,
     });
+    assertEquals(world.discord, []);
+
+    // The same holds when submitReview is called directly.
+    world.calls.length = 0;
+    await assertRejects(
+      () => world.chain.submitReview(reviewData()),
+      Error,
+      "execution reverted",
+    );
+    assertEquals(world.calls.map((call) => call.kind), ["simulate"]);
   });
 });
 
@@ -374,7 +408,7 @@ Deno.test("a target with no Ethos profile can still be reviewed", async () => {
   await withFakes(directory, async (world) => {
     const result = await postReview(reviewerXId, reviewBody());
     assertEquals(result.status, 200);
-    assertEquals(world.calls.length, 1);
+    assertEquals(world.calls.length, 2);
   });
 
   // Neither side has a profile id: two missing ids are not a match.
@@ -387,7 +421,7 @@ Deno.test("a target with no Ethos profile can still be reviewed", async () => {
   await withFakes(directory, async (world) => {
     const result = await postReview(reviewerXId, reviewBody());
     assertEquals(result.status, 200);
-    assertEquals(world.calls.length, 1);
+    assertEquals(world.calls.length, 2);
   });
 
   // Nor is a target record with no Ethos user id at all.
@@ -398,7 +432,7 @@ Deno.test("a target with no Ethos profile can still be reviewed", async () => {
   await withFakes(directory, async (world) => {
     const result = await postReview(reviewerXId, reviewBody());
     assertEquals(result.status, 200);
-    assertEquals(world.calls.length, 1);
+    assertEquals(world.calls.length, 2);
   });
 });
 
@@ -527,7 +561,7 @@ Deno.test("submitReview refuses non-string or oversized input before signing", a
   });
 });
 
-Deno.test("a 2000-character review in non-Latin text or emoji is accepted and sent once", async () => {
+Deno.test("a 2000-character review in non-Latin text or emoji is accepted and fits the gas limit", async () => {
   const fullLength: [string, string, string][] = [
     ["Chinese", "评".repeat(200), "这是一条很长的评价。".repeat(200)],
     ["Arabic", "م".repeat(200), "مراجعة ".repeat(285) + "نعم!!"],
@@ -546,22 +580,29 @@ Deno.test("a 2000-character review in non-Latin text or emoji is accepted and se
     assertEquals(validateReviewContent(comment, description), { valid: true });
 
     await withFakes({}, async (world) => {
-      const { MAX_METADATA_BYTES, submitReview } = world.chain;
+      const {
+        estimateReviewGas,
+        MAX_METADATA_BYTES,
+        REVIEW_GAS_LIMIT,
+        submitReview,
+      } = world.chain;
       const subjectXAccountId = randomDigits();
       await submitReview(
         reviewData({ comment, description, subjectXAccountId }),
       );
 
-      assertEquals(world.calls.length, 1, `${label} is sent once`);
-      const sent = world.calls[0];
-      assertEquals(sent.args.length, 6, "no gas override");
-      const [, , , sentComment, metadata] = sent.args as [
+      const sent = world.calls.find((call) => call.kind === "send");
+      assert(sent, `${label} is sent`);
+      const [, , , sentComment, metadata, , overrides] = sent.args as [
         number,
         string,
         string,
         string,
         string,
+        unknown,
+        { gasLimit: number },
       ];
+      assertEquals(overrides, { gasLimit: REVIEW_GAS_LIMIT });
       assertEquals(sentComment, comment);
       assert(JSON.parse(metadata).description.endsWith(description), label);
 
@@ -569,8 +610,32 @@ Deno.test("a 2000-character review in non-Latin text or emoji is accepted and se
       const metadataBytes = utf8ByteLength(metadata);
       assert(commentBytes <= MAX_TITLE_BYTES, label);
       assert(metadataBytes <= MAX_METADATA_BYTES, label);
+      // The cost of this review, with a quarter to spare, is within the limit.
+      const gas = estimateReviewGas(
+        commentBytes,
+        metadataBytes,
+        utf8ByteLength(subjectXAccountId),
+      );
+      assert(gas * 1.25 <= REVIEW_GAS_LIMIT, `${label}: ${gas} gas`);
     });
   }
+});
+
+Deno.test("the gas limit is the largest review allowed plus headroom", async () => {
+  // 2000 characters of 3 bytes each, the most a description can be.
+  assertEquals(MAX_DESCRIPTION_BYTES, 6000);
+  assertEquals(MAX_TITLE_BYTES, 600);
+  await withFakes({}, ({ chain }) => {
+    const largest = chain.estimateReviewGas(
+      MAX_TITLE_BYTES,
+      chain.MAX_METADATA_BYTES,
+      chain.MAX_ACCOUNT_BYTES,
+    );
+    assertEquals(chain.REVIEW_GAS_LIMIT, 6_800_000);
+    assert(largest * 1.25 <= chain.REVIEW_GAS_LIMIT);
+    assert(chain.REVIEW_GAS_LIMIT < largest * 1.3, "bounded, not open-ended");
+    return Promise.resolve();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -730,7 +795,7 @@ Deno.test("the /api/twitter/user fallback still reviews someone else", async () 
   await withFakes(directory, async (world) => {
     const result = await postReview(reviewerXId, reviewBody());
     assertEquals(result.status, 200);
-    assertEquals(world.calls.length, 1);
+    assertEquals(world.calls.length, 2);
     assertEquals(world.calls[0].args[5], {
       account: String(targetXId),
       service: "x.com",
@@ -927,9 +992,31 @@ const NOT_A_HANDLE: [string, string][] = [
   ["@here after a handle", "handle @here"],
   ["a role mention", "<@&123456>"],
   ["a leading @", "@target_handle"],
-  ["more than 15 characters", "a".repeat(16)],
+  ["more than 20 characters", "a".repeat(21)],
   ["markdown", "**bold**"],
 ];
+
+// Ethos stores usernames of up to 20 characters, five more than X states.
+const HANDLE_OF_20 = "x_20_characters_long";
+
+Deno.test("a 20-character handle is accepted on the review route", async () => {
+  assertEquals(HANDLE_OF_20.length, 20);
+  const { reviewerXId, targetXId, directory } = people();
+  directory[HANDLE_OF_20] = directory.target_handle;
+
+  await withFakes(directory, async (world) => {
+    const result = await postReview(
+      reviewerXId,
+      reviewBody({ profileUsername: HANDLE_OF_20 }),
+    );
+    assertEquals(result.status, 200);
+    assertEquals(world.calls.map((call) => call.kind), ["simulate", "send"]);
+    assertEquals(world.calls[1].args[5], {
+      account: targetXId,
+      service: "x.com",
+    });
+  });
+});
 
 Deno.test("a target that is not an X handle gets a 400 on the review route", async () => {
   for (const [label, profileUsername] of NOT_A_HANDLE) {
@@ -969,7 +1056,13 @@ Deno.test("a target that is not an X handle gets a 400 on the slash route and no
 
 Deno.test("a slash request for a normal handle reaches Discord and pings nobody", async () => {
   for (
-    const handle of ["target_handle", "VitalikButerin", "a", "x_15_chars_long"]
+    const handle of [
+      "target_handle",
+      "VitalikButerin",
+      "a",
+      "x_15_chars_long",
+      HANDLE_OF_20,
+    ]
   ) {
     const { reviewerXId, directory } = people();
     await withFakes(directory, async (world) => {

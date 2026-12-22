@@ -1,6 +1,7 @@
 import { ethers } from "ethers";
 import {
   MAX_DESCRIPTION_BYTES,
+  MAX_TITLE_BYTES,
   utf8ByteLength,
   validateReviewContent,
 } from "./security.ts";
@@ -103,13 +104,43 @@ function buildMetadata(description: string): string {
   });
 }
 
-// Largest sizes, in UTF-8 bytes, of the strings addReview stores. These caps
-// are what bounds the cost of a review. No gas limit is set here: the wallet
-// estimates gas for each call, which also stops a call that would revert
-// before anything is signed.
+// Largest sizes, in UTF-8 bytes, of the strings addReview stores.
 export const MAX_ACCOUNT_BYTES = 64; // X account ids are about 20 digits
+const SERVICE_BYTES = utf8ByteLength("x.com");
 export const MAX_METADATA_BYTES = utf8ByteLength(buildMetadata("")) +
   MAX_DESCRIPTION_BYTES;
+
+// What a review costs, counted from what the contract does with it:
+// - every 32 bytes of a stored string fills a fresh storage slot (20,000 gas
+//   to set it + 2,100 for first access), plus one slot for the length;
+// - every byte is also paid for as calldata (16 gas, counted as non-zero),
+//   with 512 bytes allowed for the ABI layout around the strings;
+// - a fixed allowance for the rest of the call: the base transaction, the
+//   review's other fields and indexes, profile lookups and the event.
+const GAS_PER_STORAGE_SLOT = 22_100;
+const GAS_PER_CALLDATA_BYTE = 16;
+const ABI_LAYOUT_BYTES = 512;
+const FIXED_GAS = 500_000;
+const GAS_HEADROOM = 1.25;
+
+export function estimateReviewGas(
+  commentBytes: number,
+  metadataBytes: number,
+  accountBytes: number,
+): number {
+  const strings = [commentBytes, metadataBytes, accountBytes, SERVICE_BYTES];
+  const slots = strings.reduce((n, bytes) => n + Math.ceil(bytes / 32) + 1, 0);
+  const calldataBytes = strings.reduce((n, bytes) => n + bytes, ABI_LAYOUT_BYTES);
+  return FIXED_GAS + slots * GAS_PER_STORAGE_SLOT +
+    calldataBytes * GAS_PER_CALLDATA_BYTE;
+}
+
+// The gas limit sent with every addReview: the largest review allowed plus
+// 25% headroom, rounded up to the next 100,000. Unused gas is not charged.
+export const REVIEW_GAS_LIMIT = Math.ceil(
+  estimateReviewGas(MAX_TITLE_BYTES, MAX_METADATA_BYTES, MAX_ACCOUNT_BYTES) *
+    GAS_HEADROOM / 100_000,
+) * 100_000;
 
 // Builds the review contract bound to the app wallet. Kept in one replaceable
 // place so tests can stand in a fake and never sign or send anything.
@@ -123,7 +154,7 @@ export const reviewChain = {
 
 export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmissionResult> {
   // Check type and size again here, before a wallet exists to sign with, so
-  // no caller can put more onchain than the byte caps allow.
+  // no caller can put more onchain than the gas limit was sized for.
   const content = validateReviewContent(reviewData.comment, reviewData.description);
   if (!content.valid) {
     throw new Error(content.error);
@@ -186,15 +217,23 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
       contractAddress: config.contractAddress
     });
     
-    // Submit transaction
-    const tx = await contract.addReview(
+    const args = [
       score,
       reviewData.subjectAddress,
       "0x0000000000000000000000000000000000000000", // No payment token (ETH)
       reviewData.comment,
       metadata,
-      attestationDetails
-    );
+      attestationDetails,
+    ];
+    const overrides = { gasLimit: REVIEW_GAS_LIMIT };
+
+    // A fixed gas limit skips the gas estimate that used to stop a failing
+    // call before it was sent. Simulate it instead (nothing is signed): a
+    // review that would revert or run out of gas is refused here for free.
+    await contract.addReview.staticCall(...args, overrides);
+
+    // Submit transaction
+    const tx = await contract.addReview(...args, overrides);
     
     console.log("📝 Transaction submitted, waiting for confirmation...", tx.hash);
     
