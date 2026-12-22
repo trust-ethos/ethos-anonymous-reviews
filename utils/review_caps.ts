@@ -115,9 +115,15 @@ function logChunkBlocks(): number {
     : LOG_CHUNK_BLOCKS;
 }
 
-function unavailable(why: string): ReviewCapError {
-  // Public chain facts only: never the reviewer, never the target.
-  console.error("⛔ Review cap count unavailable:", why);
+function unavailable(step: string, error?: unknown): ReviewCapError {
+  // The step and the error's code only: an RPC error's full text can carry
+  // the provider URL. Never the reviewer, never the target.
+  const code = (error as { code?: unknown } | null)?.code;
+  console.error(
+    "⛔ Review cap count unavailable:",
+    step,
+    typeof code === "string" ? code : "",
+  );
   return new ReviewCapError("count-unavailable");
 }
 
@@ -147,7 +153,7 @@ export async function reserveReviewSlot(
       reader.getTransactionCount(wallet, "pending"),
     ]);
   } catch (error) {
-    throw unavailable(error instanceof Error ? error.message : String(error));
+    throw unavailable("reading the latest block and nonce failed", error);
   }
   if (!Number.isInteger(nonce) || !Number.isInteger(pendingNonce)) {
     throw unavailable("nonce is not a number");
@@ -166,9 +172,7 @@ export async function reserveReviewSlot(
     try {
       before = await reader.getBlock(fromBlock - 1);
     } catch (error) {
-      throw unavailable(
-        error instanceof Error ? error.message : String(error),
-      );
+      throw unavailable("reading the block before the window failed", error);
     }
     if (!before || before.timestamp > head.timestamp - CAP_WINDOW_SECONDS) {
       throw unavailable("blocks do not span 24 hours");
@@ -216,7 +220,7 @@ export async function reserveReviewSlot(
       }
     });
   } catch (error) {
-    throw unavailable(error instanceof Error ? error.message : String(error));
+    throw unavailable("reading the wallet's review events failed", error);
   }
 
   if (forTarget >= MAX_REVIEWS_PER_TARGET_PER_DAY) {
