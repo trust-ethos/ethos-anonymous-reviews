@@ -78,6 +78,13 @@ class FakeChain {
   headUnreadable = false;
   nonceUnreadable = false;
   /**
+   * Set to make the nonce read at a numbered block fail; `read` counts those
+   * reads from 1.
+   */
+  breakNonce?: (read: number) => Error | undefined;
+  /** How many nonces have been asked for at a numbered block. */
+  nonceReads = 0;
+  /**
    * Set to make an eth_call fail or lie. `read` counts the count's eth_calls
    * from 1; `honest` is what the chain would have answered.
    */
@@ -196,7 +203,9 @@ class FakeChain {
       getBlock: (tag: number | "latest") => {
         this.requests.push(["getBlock", tag]);
         if (this.headUnreadable || tag !== "latest") {
-          return Promise.reject(new Error("rpc is down"));
+          // Words a node could use; a failed read of "latest" is never
+          // taken to mean a block is missing.
+          return Promise.reject(new Error("rpc is down: block not found"));
         }
         return Promise.resolve({
           number: this.head,
@@ -208,7 +217,11 @@ class FakeChain {
         if (this.nonceUnreadable) {
           return Promise.reject(new Error("rpc is down"));
         }
-        if (tag !== "pending") this.events.push("counted");
+        if (tag !== "pending") {
+          const broken = this.breakNonce?.(++this.nonceReads);
+          if (broken) return Promise.reject(broken);
+          this.events.push("counted");
+        }
         return Promise.resolve(
           tag === "pending" ? this.nonce + this.pending : this.nonce,
         );
@@ -378,8 +391,13 @@ async function withWorld<T>(fn: (world: World) => Promise<T>): Promise<T> {
   console.warn = capture;
   console.info = capture;
   console.debug = capture;
-  // The CSRF and nonce stores schedule hour-long clean-ups; skip them.
-  globalThis.setTimeout = (() => 0) as unknown as typeof setTimeout;
+  // The CSRF and nonce stores schedule hour-long clean-ups; skip them. The
+  // count's short pause before it tries again is left to run.
+  globalThis.setTimeout =
+    ((...args: Parameters<typeof setTimeout>) =>
+      Number(args[1]) >= MINUTE * 1000
+        ? 0
+        : real.setTimeout(...args)) as unknown as typeof setTimeout;
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
     if (url === "https://api.ethos.network/api/v2/users/by/x") {
@@ -568,7 +586,7 @@ Deno.test("under both caps a review is posted with the wallet's nonce, at 200 ms
         "call",
         "call",
       ]);
-      assert(reads.length <= caps.MAX_COUNT_READS);
+      assert(reads.length <= caps.MAX_READS_PER_ATTEMPT);
       for (const [kind, tx] of reads) {
         if (kind !== "call") continue;
         assertEquals((tx as CallRequest).to, MULTICALL3);
@@ -636,7 +654,7 @@ Deno.test("the 26th review from the wallet in 24 hours gets a 429 for every targ
     }
     assertEquals(fake.posted, []);
     assert(!fake.events.includes("simulated"));
-    assert(fake.countReads().length <= 2 * caps.MAX_COUNT_READS);
+    assert(fake.countReads().length <= 2 * caps.MAX_READS_PER_ATTEMPT);
   });
 
   // One fewer and the 25th goes through.
@@ -756,7 +774,7 @@ Deno.test("an index past the end of the wallet's list is the end of the list, no
   });
 });
 
-Deno.test("the count never makes more than MAX_COUNT_READS requests, however long the wallet's history", async () => {
+Deno.test("the count never makes more than MAX_READS_PER_ATTEMPT requests in one attempt, however long the wallet's history", async () => {
   // The wallet's nonce is far above its number of reviews, so the end of the
   // list has to be searched for.
   for (const [nonce, reviews] of [[150, 40], [1_000, 3], [30_000, 290]]) {
@@ -771,7 +789,10 @@ Deno.test("the count never makes more than MAX_COUNT_READS requests, however lon
       assertEquals(result.status, 200, `nonce ${nonce}`);
       const reads = fake.countReads().length;
       assert(reads > 5, `nonce ${nonce}: ${reads} reads`);
-      assert(reads <= caps.MAX_COUNT_READS, `nonce ${nonce}: ${reads} reads`);
+      assert(
+        reads <= caps.MAX_READS_PER_ATTEMPT,
+        `nonce ${nonce}: ${reads} reads`,
+      );
       assert(fake.reviewsRead <= caps.MAX_REVIEWS_PER_DAY);
 
       // The count was right: one more of this target is the 4th.
@@ -790,7 +811,7 @@ Deno.test("the count never makes more than MAX_COUNT_READS requests, however lon
     assertEquals(result.status, 503);
     assertEquals(result.body, UNAVAILABLE);
     assertEquals(fake.posted, []);
-    assert(fake.countReads().length <= caps.MAX_COUNT_READS);
+    assert(fake.countReads().length <= caps.MAX_READS_PER_ATTEMPT);
   });
 });
 
@@ -890,7 +911,7 @@ Deno.test("an RPC error, a rate-limit answer or a malformed answer at any read g
       assertEquals(world.fake.posted, [], label);
       assert(!world.fake.events.includes("simulated"), label);
       assert(
-        world.fake.countReads().length <= world.caps.MAX_COUNT_READS,
+        world.fake.countReads().length <= world.caps.MAX_READS_PER_ATTEMPT,
         label,
       );
       await assertNothingAboutTheReviewer(world, [result]);
@@ -911,6 +932,307 @@ Deno.test("an RPC error, a rate-limit answer or a malformed answer at any read g
     );
     assertEquals(error.status, 503);
     assertEquals(world.fake.posted, []);
+  });
+});
+
+// What ethers 6.13.2 makes of a node's "block not found": for a nonce read,
+// UNKNOWN_ERROR with the node's words in error.error; for an eth_call, a
+// revert with no data and the node's words in error.info.error.
+const noBlockForNonce = () =>
+  Object.assign(new Error("could not coalesce error"), {
+    code: "UNKNOWN_ERROR",
+    error: { code: -32000, message: "block not found: 0x4674a2c" },
+  });
+const noBlockForCall = (words = "block not found: 0x4674a2c") =>
+  Object.assign(new Error("missing revert data"), {
+    code: "CALL_EXCEPTION",
+    data: null,
+    info: { error: { code: -32000, message: words } },
+  });
+
+Deno.test("a node that doesn't have the block yet: the count is taken again and the review is posted", async () => {
+  const lags: Record<string, (fake: FakeChain) => void> = {
+    "the nonce read": (fake) => {
+      fake.breakNonce = (read) => read === 1 ? noBlockForNonce() : undefined;
+    },
+    "the first contract read": (fake) => {
+      fake.breakCall = (read) => read === 1 ? noBlockForCall() : undefined;
+    },
+    "the reviews read ('header not found')": (fake) => {
+      fake.breakCall = (read) =>
+        read === 2 ? noBlockForCall("header not found") : undefined;
+    },
+    "two reads in a row": (fake) => {
+      fake.breakNonce = (read) => read === 1 ? noBlockForNonce() : undefined;
+      fake.breakCall = (read) =>
+        read === 1 ? noBlockForCall("unknown block") : undefined;
+    },
+  };
+  for (const [label, lag] of Object.entries(lags)) {
+    await withWorld(async (world) => {
+      const { fake, caps } = world;
+      const targetXId = world.addTarget("target_handle");
+      fake.nonce = 5;
+      fake.seed(targetXId, 2, 2 * HOUR);
+      lag(fake);
+
+      const result = await postReview(world);
+      assertEquals(result.status, 200, label);
+      assertEquals(fake.posted.length, 1, label);
+      assertEquals(fake.posted[0].nonce, 5, label);
+      assertEquals(fake.reviewsOf(targetXId), 3, label);
+      assertEquals(sends(world), 1, label);
+      assert(fake.countReads().length <= caps.MAX_COUNT_READS, label);
+      // Nothing was logged as unavailable, and nothing about the reviewer.
+      assert(
+        !world.logs.some((line) => line.includes("count unavailable")),
+        label,
+      );
+      await assertNothingAboutTheReviewer(world, [result]);
+
+      // The same count again finds the review just posted: at the cap.
+      fake.breakNonce = undefined;
+      fake.breakCall = undefined;
+      assertEquals((await postReview(world)).status, 429, label);
+    });
+  }
+});
+
+Deno.test("a node that never has the block: 503 after 3 attempts, nothing simulated or sent", async () => {
+  const lags: Record<string, (fake: FakeChain) => void> = {
+    "the nonce read": (fake) => {
+      fake.breakNonce = noBlockForNonce;
+    },
+    "every contract read": (fake) => {
+      fake.breakCall = () => noBlockForCall();
+    },
+  };
+  for (const [label, lag] of Object.entries(lags)) {
+    await withWorld(async (world) => {
+      const { fake, caps } = world;
+      const targetXId = world.addTarget("target_handle");
+      fake.nonce = 5;
+      fake.seed(targetXId, 1, 2 * HOUR);
+      lag(fake);
+
+      const started = performance.now();
+      const result = await postReview(world);
+      assertEquals(result.status, 503, label);
+      assertEquals(result.body, UNAVAILABLE, label);
+      assert(performance.now() - started < 2000, label);
+      assertEquals(
+        fake.requests.filter((request) =>
+          (request as unknown[])[0] === "getBlock"
+        ).length,
+        caps.MAX_COUNT_ATTEMPTS,
+        label,
+      );
+      assert(fake.requests.length <= caps.MAX_COUNT_READS, label);
+      assertEquals(fake.posted, [], label);
+      assertEquals(sends(world), 0, label);
+      assert(!fake.events.includes("simulated"), label);
+      // One log line, with the step and the error's code only.
+      const lines = world.logs.filter((line) =>
+        line.includes("Review cap count unavailable")
+      );
+      assertEquals(lines.length, 1, label);
+      assert(
+        !world.logs.some((line) => line.includes("block not found")),
+        label,
+      );
+      await assertNothingAboutTheReviewer(world, [result]);
+    });
+  }
+});
+
+Deno.test("a review that lands while the count waits to try again is counted, and one still on its way answers busy", async () => {
+  // The node lacks the block for the first attempt's reviews read. Before
+  // the second attempt, another server's review of the same target lands.
+  const landsBetween = (fake: FakeChain, targetXId: string) => {
+    fake.breakCall = (read) => {
+      if (read !== 2) return undefined;
+      fake.nonce++;
+      fake.head++;
+      fake.headTimeMs += fake.blockMs;
+      fake.reviews.push({
+        block: fake.head,
+        author: WALLET,
+        account: targetXId,
+        archived: false,
+      });
+      return noBlockForCall();
+    };
+  };
+
+  // It was the target's third of the day: the second attempt sees it at its
+  // own block and refuses. Nothing of the first attempt is used.
+  await withWorld(async (world) => {
+    const { fake } = world;
+    const targetXId = world.addTarget("target_handle");
+    fake.nonce = 5;
+    fake.seed(targetXId, 2, 2 * HOUR);
+    landsBetween(fake, targetXId);
+    const first = fake.head;
+
+    const result = await postReview(world);
+    assertEquals(result.status, 429);
+    assertEquals(fake.posted, []);
+    assert(!fake.events.includes("simulated"));
+    const blocks = fake.requests.filter((request) =>
+      (request as unknown[])[0] === "call"
+    ).map((request) => (request as [string, CallRequest])[1].blockTag);
+    assertEquals(blocks, [first, first, first + 1, first + 1]);
+  });
+
+  // Under the cap, the review is sent with the nonce of the second attempt's
+  // block (6), never the first attempt's (5).
+  await withWorld(async (world) => {
+    const { fake } = world;
+    const targetXId = world.addTarget("target_handle");
+    fake.nonce = 5;
+    fake.seed(targetXId, 1, 2 * HOUR);
+    landsBetween(fake, targetXId);
+
+    const result = await postReview(world);
+    assertEquals(result.status, 200);
+    assertEquals(fake.posted.length, 1);
+    assertEquals(fake.posted[0].nonce, 6);
+    assertEquals(fake.reviewsOf(targetXId), 3);
+  });
+
+  // A transaction sent after the pinned block and not yet in one: busy.
+  await withWorld(async (world) => {
+    const { fake } = world;
+    const targetXId = world.addTarget("target_handle");
+    fake.nonce = 5;
+    fake.seed(targetXId, 1, 2 * HOUR);
+    fake.breakCall = (read) => {
+      if (read !== 2) return undefined;
+      fake.pending = 1;
+      return noBlockForCall();
+    };
+
+    const result = await postReview(world);
+    assertEquals(result.status, 503);
+    assertStringIncludes(result.body.error, "try again in a moment");
+    assertEquals(fake.posted, []);
+    assert(!fake.events.includes("simulated"));
+  });
+});
+
+Deno.test("only a missing block is taken again: a rate limit, a revert, a bad answer, a cap and 'busy' are answered at once", async () => {
+  const attempts = (fake: FakeChain) =>
+    fake.requests.filter((request) => (request as unknown[])[0] === "getBlock")
+      .length;
+  const once: Record<string, [(fake: FakeChain) => void, number]> = {
+    "a rate limit in the JSON body of the nonce read": [(fake) => {
+      fake.breakNonce = () =>
+        Object.assign(new Error("could not coalesce error"), {
+          code: "UNKNOWN_ERROR",
+          error: { code: -32016, message: "over rate limit" },
+        });
+    }, 503],
+    "a rate limit in the JSON body of a contract read": [(fake) => {
+      fake.breakCall = () =>
+        Object.assign(new Error("missing revert data"), {
+          code: "CALL_EXCEPTION",
+          data: null,
+          info: { error: { code: -32016, message: "over rate limit" } },
+        });
+    }, 503],
+    "an HTTP 429": [(fake) => {
+      fake.breakCall = () =>
+        Object.assign(new Error("server response 429"), {
+          code: "SERVER_ERROR",
+        });
+    }, 503],
+    "a read reverted as a whole": [(fake) => {
+      fake.breakCall = reverted;
+    }, 503],
+    // The contract's own words, however they read, are not the node's.
+    "a revert whose reason is 'block not found'": [(fake) => {
+      fake.breakCall = () =>
+        Object.assign(new Error('execution reverted: "block not found"'), {
+          code: "CALL_EXCEPTION",
+          data: "0x08c379a0",
+          reason: "block not found",
+          info: { error: { code: 3, message: "block not found" } },
+        });
+    }, 503],
+    "the latest block itself cannot be read ('block not found')": [(fake) => {
+      fake.headUnreadable = true;
+    }, 503],
+    "an answer taken at another block": [(fake) => {
+      fake.breakCall = (_read, _honest, tx) =>
+        answerAggregate3(
+          tx,
+          { number: tx.blockTag - 1, timestamp: fake.timeOf(tx.blockTag) },
+          () => null,
+        );
+    }, 503],
+    "a review that is not the wallet's ('unknown block' as its account)": [
+      (fake) => {
+        fake.tamper = (review) => {
+          review[2] = STRANGER;
+          review[8] = ["unknown block", "x.com"];
+        };
+      },
+      503,
+    ],
+    "a pending transaction (busy)": [(fake) => {
+      fake.pending = 1;
+    }, 503],
+    "the target's cap": [(fake) => {
+      fake.seed(fake.reviews[0].account, 2, HOUR);
+    }, 429],
+  };
+  for (const [label, [breakIt, status]] of Object.entries(once)) {
+    await withWorld(async (world) => {
+      const { fake } = world;
+      const targetXId = world.addTarget("target_handle");
+      fake.nonce = 5;
+      fake.seed(targetXId, 1, 2 * HOUR);
+      breakIt(fake);
+
+      const result = await postReview(world);
+      assertEquals(result.status, status, label);
+      assertEquals(attempts(fake), 1, label);
+      assertEquals(fake.posted, [], label);
+      assert(!fake.events.includes("simulated"), label);
+    });
+  }
+
+  await withWorld(({ caps }) => {
+    for (
+      const words of [
+        "block not found: 0x4674a2c",
+        "header not found",
+        "unknown block",
+        "header for hash not found",
+        "could not find block 73878060",
+      ]
+    ) {
+      assert(caps.missingBlock(noBlockForCall(words)), words);
+      assert(caps.missingBlock({ error: { message: words } }), words);
+    }
+    for (
+      const words of [
+        "over rate limit",
+        "execution reverted",
+        "request timed out",
+        "nonce too low",
+        "already known",
+        "method not found",
+        "transaction not found",
+        "resource not found",
+        "blocked",
+      ]
+    ) {
+      assert(!caps.missingBlock(noBlockForCall(words)), words);
+    }
+    assert(!caps.missingBlock(null));
+    assert(!caps.missingBlock(undefined));
+    return Promise.resolve();
   });
 });
 
@@ -1058,12 +1380,186 @@ Deno.test("a transaction replaced while waiting for confirmation is reported as 
   });
 });
 
+// What a send that the node answers "already known" rejects with. The first
+// two are what ethers 6.13.2 really builds (UNKNOWN_ERROR, "could not coalesce
+// error"): once with the node's words copied into the message, as ethers
+// does, and once with them only inside the error, as an RPC that wraps the
+// node's answer leaves them.
+const ALREADY_KNOWN: Record<string, () => Error> = {
+  "in the error's message": () =>
+    Object.assign(
+      new Error(
+        'could not coalesce error (error={ "code": -32000, "message": "already known" }, payload={ "id": 9, "jsonrpc": "2.0", "method": "eth_sendRawTransaction", "params": [ "0x02f8" ] }, code=UNKNOWN_ERROR, version=6.13.2)',
+      ),
+      { code: "UNKNOWN_ERROR", shortMessage: "could not coalesce error" },
+    ),
+  "nested in the error, not in its message": () =>
+    Object.assign(new Error("could not coalesce error"), {
+      code: "UNKNOWN_ERROR",
+      shortMessage: "could not coalesce error",
+      error: {
+        code: -32603,
+        message: "Internal error",
+        data: { code: -32000, message: "already known" },
+      },
+    }),
+  "nested in the error's info": () =>
+    Object.assign(new Error("processing response error"), {
+      code: "SERVER_ERROR",
+      info: { error: { code: -32000, message: "ALREADY KNOWN" } },
+    }),
+};
+
+/** Makes the fake contract's send reject with `error`; the count is real. */
+function sendRejectsWith(world: World, error: () => Error) {
+  const { fake } = world;
+  world.chain.reviewChain.connect = () => {
+    const contract = fake.contract();
+    const addReview = Object.assign(
+      (...args: unknown[]) => {
+        fake.requests.push(["addReview", args]);
+        // The node holds the transaction: it is on its way, not in a block.
+        fake.pending = 1;
+        return Promise.reject(error());
+      },
+      { staticCall: contract.addReview.staticCall },
+    );
+    return { ...contract, addReview } as unknown as ReturnType<
+      typeof world.chain.reviewChain.connect
+    >;
+  };
+}
+
+function sends(world: World): number {
+  return world.fake.requests.filter((request) =>
+    (request as unknown[])[0] === "addReview"
+  ).length;
+}
+
+Deno.test("'already known' is never answered as not posted, and nothing is sent again", async () => {
+  for (const [where, error] of Object.entries(ALREADY_KNOWN)) {
+    await withWorld(async (world) => {
+      world.addTarget("target_handle");
+      sendRejectsWith(world, error);
+
+      const result = await postReview(world);
+      assertEquals(result.status, 409, where);
+      assertEquals(result.body, {
+        error:
+          "Your review may already have been sent. Please check the profile on Ethos before trying again.",
+        maybeSent: true,
+      }, where);
+      // Not a failure, not "busy", no invitation to try again straight away,
+      // and none of the error's own text (it carries the signed transaction).
+      const said = JSON.stringify(result.body);
+      for (
+        const wrong of [
+          /not posted/i,
+          /fail/i,
+          /another review/i,
+          /in a moment/i,
+          /later/i,
+          /coalesce|0x02f8/i,
+        ]
+      ) {
+        assert(!wrong.test(said), `${where}: says ${wrong}`);
+      }
+      // One send, and no second one behind the person's back.
+      assertEquals(sends(world), 1, where);
+      assertEquals(world.fake.posted, []);
+      assert(!world.logs.some((line) => line.includes("Review not posted")));
+
+      // Trying again at once sends nothing either: the known transaction is
+      // still on its way, which the count sees as the wallet being busy.
+      const retry = await postReview(
+        world,
+        "target_handle",
+        world.addReviewer(),
+      );
+      assertEquals(retry.status, 503);
+      assertEquals(sends(world), 1, where);
+      await assertNothingAboutTheReviewer(world, [result, retry]);
+    });
+  }
+});
+
+Deno.test("'already known' is not a lost nonce race, wherever the words are", async () => {
+  await withWorld((world) => {
+    const { caps } = world;
+    for (const [where, error] of Object.entries(ALREADY_KNOWN)) {
+      assert(caps.alreadyKnown(error()), where);
+      assert(!caps.lostNonceRace(error()), where);
+    }
+    assert(caps.alreadyKnown("already known"));
+    for (
+      const other of [
+        new Error("nonce too low"),
+        new Error("replacement transaction underpriced"),
+        new Error("rpc is down"),
+        Object.assign(new Error("x"), { info: { error: { message: "y" } } }),
+        null,
+        undefined,
+        42,
+      ]
+    ) {
+      assert(!caps.alreadyKnown(other));
+    }
+    // An error that points at itself is searched without going round forever.
+    const loop: Record<string, unknown> = { message: "x" };
+    loop.cause = loop;
+    assert(!caps.alreadyKnown(loop));
+    return Promise.resolve();
+  });
+});
+
+Deno.test("'nonce too low' and 'replacement transaction underpriced' still answer busy", async () => {
+  const races: Array<() => Error> = [
+    // As a node words them.
+    () => new Error("nonce too low: next nonce 94, tx nonce 93"),
+    () => new Error("replacement transaction underpriced"),
+    // As ethers 6.13.2 reports them.
+    () =>
+      Object.assign(new Error("nonce has already been used"), {
+        code: "NONCE_EXPIRED",
+        info: { error: { code: -32000, message: "nonce too low" } },
+      }),
+    () =>
+      Object.assign(new Error("replacement fee too low"), {
+        code: "REPLACEMENT_UNDERPRICED",
+        info: {
+          error: {
+            code: -32000,
+            message: "replacement transaction underpriced",
+          },
+        },
+      }),
+  ];
+  for (const error of races) {
+    await withWorld(async (world) => {
+      world.addTarget("target_handle");
+      sendRejectsWith(world, error);
+
+      assert(world.caps.lostNonceRace(error()));
+      assert(!world.caps.alreadyKnown(error()));
+      const result = await postReview(world);
+      assertEquals(result.status, 503);
+      assertEquals(result.body, {
+        error:
+          "Another review is being posted right now. Please try again in a moment.",
+      });
+      assertEquals(sends(world), 1);
+    });
+  }
+});
+
 Deno.test("the caps are named constants in one place and the existing per-reviewer limit is untouched", async () => {
   await withWorld(async (world) => {
     assertEquals(world.caps.MAX_REVIEWS_PER_TARGET_PER_DAY, 3);
     assertEquals(world.caps.MAX_REVIEWS_PER_DAY, 25);
     assertEquals(world.caps.CAP_WINDOW_SECONDS, 86_400);
-    assertEquals(world.caps.MAX_COUNT_READS, 9);
+    assertEquals(world.caps.MAX_COUNT_ATTEMPTS, 3);
+    assertEquals(world.caps.MAX_READS_PER_ATTEMPT, 9);
+    assertEquals(world.caps.MAX_COUNT_READS, 27);
 
     // The same person's fourth submission in five minutes is still refused
     // by the in-memory limit, before anything is asked of the chain.

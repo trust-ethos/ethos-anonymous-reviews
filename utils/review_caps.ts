@@ -52,12 +52,32 @@ const OUT_OF_RANGE_PANIC = ethers.concat([
 const PLACES_PER_READ = 64;
 const MAX_END_SEARCH_READS = 4;
 
+// A count is taken at one numbered block, and Base's public RPC is several
+// nodes behind one address: the node asked for the nonce or the reviews at
+// that block may not have it yet, and says so ("block not found"). Then the
+// whole count is taken again from a new latest block after a short pause,
+// and after the third such answer it is refused. Each attempt is complete in
+// itself: nothing read in one is used in another, and no check is relaxed.
+//
+// The pause is 300 ms, then 600 ms (900 ms at most). It must be longer than
+// the 250 ms for which an ethers provider repeats the answer to a request it
+// has just made, failures included (cacheTimeout): any shorter and the "new"
+// latest block and the refusal could be the old ones, never asked again.
+export const MAX_COUNT_ATTEMPTS = 3;
+const RETRY_PAUSE_MS = 300;
+
 /**
- * The most RPC requests one count makes: the head block, the nonce twice,
- * the search for the end of the list, the newest ids if the search did not
- * already return them, and the reviews themselves. Usually it is 5.
+ * The most RPC requests one attempt at the count makes: the head block, the
+ * nonce twice, the search for the end of the list, the newest ids if the
+ * search did not already return them, and the reviews themselves. Usually
+ * it is 5.
  */
-export const MAX_COUNT_READS = 3 + MAX_END_SEARCH_READS + 1 + 1;
+export const MAX_READS_PER_ATTEMPT = 3 + MAX_END_SEARCH_READS + 1 + 1;
+/**
+ * The most RPC requests one count makes: every attempt, each at its most.
+ * A count that never meets a node without its block makes one attempt.
+ */
+export const MAX_COUNT_READS = MAX_COUNT_ATTEMPTS * MAX_READS_PER_ATTEMPT;
 
 export type ReviewCapReason =
   | "target-cap"
@@ -130,6 +150,61 @@ function unavailable(step: string, error?: unknown): ReviewCapError {
 type Head = { number: number; timestamp: number };
 
 /**
+ * A read at the head block that the node refused, kept apart from an answer
+ * that was read and found wrong: only the first can mean "no such block yet".
+ */
+class NodeRefusal {
+  constructor(readonly error: unknown) {}
+}
+function atHead<T>(read: Promise<T>): Promise<T> {
+  return read.catch((error) => {
+    throw new NodeRefusal(error);
+  });
+}
+
+/** One attempt at the count that could not be finished, and at which step. */
+class AttemptFailed {
+  readonly error: unknown;
+  /** True when the node only lacked the block the attempt was taken at. */
+  readonly blockMissing: boolean;
+
+  constructor(readonly step: string, error?: unknown) {
+    this.error = error instanceof NodeRefusal ? error.error : error;
+    this.blockMissing = error instanceof NodeRefusal &&
+      missingBlock(error.error);
+  }
+}
+
+// What a node says of a block number it does not have (yet): geth "header
+// not found", reth and op-reth "block not found: 0x…", erigon and others
+// "unknown block". Nothing wider: a rate limit, a timeout and a revert are
+// not this.
+const MISSING_BLOCK =
+  /\b(?:block|header)(?: for hash)? not found\b|\bunknown block\b|\bcould not find block\b/i;
+
+/**
+ * True when a read at a numbered block failed because the node that answered
+ * does not have that block.
+ *
+ * ethers 6.13.2 has no code of its own for it. A nonce read rejects with
+ * UNKNOWN_ERROR and the node's words in `error.error.message`; an eth_call
+ * rejects with CALL_EXCEPTION ("missing revert data") and the node's words
+ * in `error.info.error.message`. So the error is searched, not just its
+ * message. A CALL_EXCEPTION that carries revert data is the contract's own
+ * answer, whatever its words, and is never this.
+ */
+export function missingBlock(error: unknown, depth = 0): boolean {
+  if (typeof error === "string") return MISSING_BLOCK.test(error);
+  if (typeof error !== "object" || error === null || depth > 5) return false;
+  const { code, message, shortMessage, error: inner, info, data, cause } =
+    error as Record<string, unknown>;
+  if (code === "CALL_EXCEPTION" && typeof data === "string") return false;
+  return [message, shortMessage, inner, info, data, cause].some((part) =>
+    missingBlock(part, depth + 1)
+  );
+}
+
+/**
  * Asks the review contract `questions` at the head block, in one RPC request.
  * Each answer is the returned data, or null where the contract reverted the
  * way an array does for an index past its end. Throws on anything else: an
@@ -162,11 +237,11 @@ async function askAtHead(
     // part-way fails as a whole instead of looking like a shorter list.
     blockNumber,
   ];
-  const raw = await reader.call({
+  const raw = await atHead(reader.call({
     to: MULTICALL3_ADDRESS,
     data: MULTICALL3.encodeFunctionData("aggregate3", [calls]),
     blockTag: head.number,
-  });
+  }));
   const [answers] = MULTICALL3.decodeFunctionResult("aggregate3", raw);
   if (answers.length !== calls.length) throw new Error("answers are missing");
   const uint = (i: number) => {
@@ -324,8 +399,39 @@ async function newestReviews(
  * with that nonce can only land if the wallet has sent nothing since, so the
  * count is still exact when it does: of two submissions racing for the last
  * slot, on one server or on two, the chain accepts one.
+ *
+ * When the node does not have that block yet, the whole count is taken
+ * again at a new latest block, MAX_COUNT_ATTEMPTS times at most. Nothing
+ * else is tried again: a cap and "busy" are answers, and any other failure
+ * is refused at once.
  */
 export async function reserveReviewSlot(
+  reader: ChainReader,
+  wallet: string,
+  contractAddress: string,
+  target: { service: string; account: string },
+): Promise<number> {
+  for (let attempt = 1;; attempt++) {
+    try {
+      return await countAtLatestBlock(reader, wallet, contractAddress, target);
+    } catch (failure) {
+      if (!(failure instanceof AttemptFailed)) throw failure;
+      if (!failure.blockMissing || attempt >= MAX_COUNT_ATTEMPTS) {
+        throw unavailable(failure.step, failure.error);
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, RETRY_PAUSE_MS * attempt)
+      );
+    }
+  }
+}
+
+/**
+ * One attempt at the count, all of it at the latest block as one read gives
+ * it. Returns the nonce, or throws a cap or "busy" (ReviewCapError), or
+ * AttemptFailed when a read failed or an answer could not be trusted.
+ */
+async function countAtLatestBlock(
   reader: ChainReader,
   wallet: string,
   contractAddress: string,
@@ -338,21 +444,21 @@ export async function reserveReviewSlot(
     head = await reader.getBlock("latest");
     if (!head) throw new Error("no latest block");
     [nonce, pendingNonce] = await Promise.all([
-      reader.getTransactionCount(wallet, head.number),
+      atHead(reader.getTransactionCount(wallet, head.number)),
       reader.getTransactionCount(wallet, "pending"),
     ]);
   } catch (error) {
-    throw unavailable("reading the latest block and nonce failed", error);
+    throw new AttemptFailed("reading the latest block and nonce failed", error);
   }
   if (
     !Number.isSafeInteger(head.number) || !Number.isSafeInteger(head.timestamp)
   ) {
-    throw unavailable("latest block is not a number");
+    throw new AttemptFailed("latest block is not a number");
   }
   if (
     !Number.isSafeInteger(nonce) || nonce < 0 || !Number.isInteger(pendingNonce)
   ) {
-    throw unavailable("nonce is not a number");
+    throw new AttemptFailed("nonce is not a number");
   }
   if (pendingNonce !== nonce) {
     // Something from this wallet is still on its way. Wait for it to land
@@ -364,7 +470,7 @@ export async function reserveReviewSlot(
   try {
     reviews = await newestReviews(reader, head, wallet, contractAddress, nonce);
   } catch (error) {
-    throw unavailable("reading the wallet's reviews failed", error);
+    throw new AttemptFailed("reading the wallet's reviews failed", error);
   }
 
   // Newest first, by the head block's own clock. Archived reviews count: an
@@ -374,7 +480,7 @@ export async function reserveReviewSlot(
   let newer = head.timestamp;
   for (const review of reviews) {
     if (review.createdAt > newer) {
-      throw unavailable("the wallet's reviews are out of order");
+      throw new AttemptFailed("the wallet's reviews are out of order");
     }
     newer = review.createdAt;
     if (head.timestamp - review.createdAt >= CAP_WINDOW_SECONDS) break;
@@ -408,6 +514,43 @@ export function lostNonceRace(error: unknown): boolean {
     return true;
   }
   const message = error instanceof Error ? error.message : String(error);
-  return /nonce too low|nonce has already been used|already known|replacement transaction underpriced/i
+  return /nonce too low|nonce has already been used|replacement transaction underpriced/i
     .test(message);
+}
+
+/**
+ * True when the node refused a send with "already known": it already holds
+ * this very transaction, which may still land. That is not a lost race, and
+ * nothing here may say the review was not posted.
+ *
+ * ethers 6.13.2 has no code of its own for it: the send rejects with
+ * UNKNOWN_ERROR ("could not coalesce error") and the node's words are in
+ * `error.error.message`, or deeper when an RPC wraps them (`error.error.data`),
+ * and only by the way in `error.message`. So the error is searched, not just
+ * its message.
+ */
+export function alreadyKnown(error: unknown, depth = 0): boolean {
+  if (typeof error === "string") return /already known/i.test(error);
+  if (typeof error !== "object" || error === null || depth > 5) return false;
+  const { message, shortMessage, error: inner, info, data, cause } =
+    error as Record<string, unknown>;
+  return [message, shortMessage, inner, info, data, cause].some((part) =>
+    alreadyKnown(part, depth + 1)
+  );
+}
+
+/**
+ * The node already holds this review's transaction, so it may be posted
+ * although no receipt was seen. What the person is told says so, and asks
+ * them to look before sending it again. Not a 503: nothing should retry it.
+ */
+export class ReviewMaybeSentError extends Error {
+  readonly status = 409;
+
+  constructor() {
+    super(
+      "Your review may already have been sent. Please check the profile on Ethos before trying again.",
+    );
+    this.name = "ReviewMaybeSentError";
+  }
 }

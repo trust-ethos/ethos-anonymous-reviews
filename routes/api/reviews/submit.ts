@@ -13,7 +13,10 @@ import {
   type SecureSession 
 } from "../../../utils/security.ts";
 import { sendSimpleDiscordNotification } from "../../../utils/discord.ts";
-import { ReviewCapError } from "../../../utils/review_caps.ts";
+import {
+  ReviewCapError,
+  ReviewMaybeSentError,
+} from "../../../utils/review_caps.ts";
 import {
   getReviewerReputation,
   isSelfReview,
@@ -436,6 +439,20 @@ export const handler: Handlers = {
           status: error.status,
           headers: { "Content-Type": "application/json" },
         });
+      }
+
+      // The node already holds this review's transaction: it may be posted.
+      // Never answered as not posted; `maybeSent` tells the form not to say
+      // it failed. Nothing about the reviewer or the target is logged.
+      if (error instanceof ReviewMaybeSentError) {
+        console.log("⏳ Review may already be sent: the node already knew the transaction");
+        return new Response(
+          JSON.stringify({ error: error.message, maybeSent: true }),
+          {
+            status: error.status,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
 
       console.error("❌ Secure review submission error:", error);
