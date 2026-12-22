@@ -5,9 +5,12 @@
 //     --allow-env scripts/prove_review_count.ts [wallet address]
 //
 // Runs the real reserveReviewSlot (utils/review_caps.ts) RUNS times through
-// the same kind of provider the app builds, and prints for each run whether
-// it succeeded, the failing step and error code if it didn't, how many
-// requests it made and how long it took, then the wallet's newest reviews as
+// the same kind of provider the app builds, with nothing tried again around
+// it: the only retries are the count's own. It prints for each run whether
+// it succeeded, how many attempts the count made (more than one means a node
+// did not have the block yet), the failing step and error code if it didn't,
+// how many requests it made and how long it took, then the wallet's newest
+// reviews as
 // the count read them, next to Blockscout's record of the same transactions.
 //
 // It fails (see decide) when the wallet's address can't be found (the verdict
@@ -19,7 +22,7 @@
 // It only reads: eth_getBlockByNumber, eth_getTransactionCount, eth_call and
 // ethers' own eth_chainId. No key is read or needed, nothing is signed and
 // nothing is sent. The wallet is its PUBLIC address: given as the argument,
-// or PINNED_WALLET once a person has confirmed it, or else searched for
+// or PINNED_WALLET (confirmed, see there), or else searched for
 // onchain (findWallet): the author of the most reviews, among the newest
 // SCAN_DEPTH, that carry exactly what the app writes (isAppReview). One
 // review proves nothing, since anyone can post a copy.
@@ -40,10 +43,20 @@ const DEFAULT_RUNS = 20;
 const PAUSE_MS = 500;
 const DEFAULT_BLOCKSCOUT = "https://base.blockscout.com";
 /**
- * The app wallet's PUBLIC address. Leave empty until a person has confirmed
- * it; when set, it is used and the search below is not made.
+ * The app wallet's PUBLIC address. When set, it is used and the search below
+ * is not made (set it to "" to search again).
+ *
+ * Confirmed on 2026-12-22: the search's live run on 6f6be7c found it as the
+ * only author of reviews exactly as the app writes them among ids 479790 to
+ * 729789 (10 reviews, the newest 600554), and
+ * https://api.ethos.network/api/v2/activities/review/600554 shows that
+ * review's author as profile 866 "Kairos Agent", with source
+ * anon.ethos.network and the app's exact disclaimer, dated 2025-12-22.
+ *
+ * It MUST change when the app's key changes (MAINNET_PRIVATE_KEY): this check
+ * would otherwise go on counting for a wallet the app no longer posts from.
  */
-export const PINNED_WALLET = "";
+export const PINNED_WALLET = "0xa5E60B3bcd4e9F1fE0f2d36027802dAE184689F8";
 /**
  * The wallet search: how many of the newest reviews it reads (the wallet's
  * last known review, of 2025-12-22, was about 130,000 back in December
@@ -207,6 +220,8 @@ function why(error: unknown): string {
 }
 
 interface Seen {
+  /** Latest blocks read: one for each attempt the count made. */
+  attempts: number;
   reads: number;
   errors: string[];
   wrongBlock: number;
@@ -226,7 +241,10 @@ function watched(provider: ethers.Provider, seen: Seen): ChainReader {
     }
   };
   return {
-    getBlock: (tag) => note(`getBlock(${tag})`, provider.getBlock(tag)),
+    getBlock: (tag) => {
+      if (tag === "latest") seen.attempts++;
+      return note(`getBlock(${tag})`, provider.getBlock(tag));
+    },
     getTransactionCount: (address, tag) =>
       note(
         `getTransactionCount(${tag})`,
@@ -820,16 +838,18 @@ async function main(): Promise<number> {
   for (const line of found) say(`- ${line}`);
   say();
   say(
-    "| run | result | failing step | code | reads | HTTP requests (JSON-RPC calls) | HTTP statuses other than 200 | ms |",
+    "| run | result | attempts | failing step | code | reads | HTTP requests (JSON-RPC calls) | HTTP statuses other than 200 | ms |",
   );
-  say("|---|---|---|---|---|---|---|---|");
+  say("|---|---|---|---|---|---|---|---|---|");
 
   const realError = console.error;
   const newest = new Map<string, number>();
   const compact: string[] = [];
   let succeeded = 0;
+  let retried = 0;
   for (let run = 1; run <= RUNS; run++) {
     const seen: Seen = {
+      attempts: 0,
       reads: 0,
       errors: [],
       wrongBlock: 0,
@@ -870,6 +890,7 @@ async function main(): Promise<number> {
     // count-unavailable (or anything thrown) is a failed count.
     const failed = result === "count-unavailable" || result.startsWith("threw");
     if (!failed) succeeded++;
+    if (seen.attempts > 1) retried++;
     if (!failed && seen.reviews.size > 0) {
       newest.clear();
       for (const [id, createdAt] of seen.reviews) newest.set(id, createdAt);
@@ -880,14 +901,14 @@ async function main(): Promise<number> {
     ].filter(Boolean).join("; ");
     const odd = http.statuses.filter((status) => status !== 200).join(" ");
     say(
-      `| ${run} | ${result} | ${step}${
+      `| ${run} | ${result} | ${seen.attempts} | ${step}${
         detail ? ` (${detail})` : ""
       } | ${code} | ${seen.reads} | ${http.requests} (${http.methods.length}) | ${odd} | ${ms} |`,
     );
     compact.push(
       `${run}:${
         failed ? "FAIL" : "ok"
-      }[${result}] ${step} ${code} ${detail} r${seen.reads} h${http.requests}/${http.methods.length} ${
+      }[${result}] a${seen.attempts} ${step} ${code} ${detail} r${seen.reads} h${http.requests}/${http.methods.length} ${
         odd ? `s${odd} ` : ""
       }${ms}ms`
         .replace(/\s+/g, " "),
@@ -900,9 +921,13 @@ async function main(): Promise<number> {
       RUNS - succeeded
     } failed. At least ${runsNeeded(RUNS)} must count.**`,
   );
+  const retries =
+    `${retried} of ${RUNS} runs needed a retry (the count took itself again because a node did not have the block yet)`;
+  say();
+  say(`${retries}.`);
   annotate(
     "review-count-proof-runs",
-    `${succeeded}/${RUNS} counted against ${RPC_URL} wallet ${wallet}\n${
+    `${succeeded}/${RUNS} counted against ${RPC_URL} wallet ${wallet}\n${retries}\n${
       compact.join("\n")
     }`,
   );

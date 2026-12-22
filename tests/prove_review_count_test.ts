@@ -476,17 +476,27 @@ Deno.test("a pinned or given address is used and no search is made", async () =>
   assertEquals(bad.wallet, null);
   assertStringIncludes(bad.reason ?? "", "is not an address");
   assertEquals(chain.calls, 0);
-  // With neither, the search is made. Nothing is pinned yet.
+  // With neither, the search is made.
   const searched = await withNode(
     chain,
-    (provider, script) =>
-      script.resolveWallet(provider, { pinned: script.PINNED_WALLET }),
+    (provider, script) => script.resolveWallet(provider, { pinned: "" }),
   );
   assertEquals(searched.wallet?.toLowerCase(), STRANGER);
   assertStringIncludes(searched.how, "search");
   assert(chain.calls > 0);
-  const { script } = await load();
-  assertEquals(script.PINNED_WALLET, "");
+});
+
+Deno.test("the script counts for the app wallet's confirmed address by default, with no search", async () => {
+  const chain = chainWith(900n, [[300n, STRANGER]]);
+  const pinned = await withNode(
+    chain,
+    (provider, script) =>
+      script.resolveWallet(provider, { pinned: script.PINNED_WALLET }),
+  );
+  assertEquals(pinned.wallet, "0xa5E60B3bcd4e9F1fE0f2d36027802dAE184689F8");
+  assertStringIncludes(pinned.how, "pinned");
+  assertEquals(pinned.reason, null);
+  assertEquals(chain.calls, 0);
 });
 
 Deno.test("what a node says cannot become a GitHub workflow command", async () => {

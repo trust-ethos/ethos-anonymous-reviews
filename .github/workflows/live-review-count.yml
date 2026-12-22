@@ -12,6 +12,8 @@ on:
   pull_request:
     paths:
       - utils/review_caps.ts
+      # Builds the provider the count reads through (the script builds its own the same way) and calls the count.
+      - utils/blockchain.ts
       - scripts/prove_review_count.ts
       - .github/workflows/live-review-count.yml
       - deno.json
@@ -20,6 +22,8 @@ on:
     branches: [main]
     paths:
       - utils/review_caps.ts
+      # Builds the provider the count reads through (the script builds its own the same way) and calls the count.
+      - utils/blockchain.ts
       - scripts/prove_review_count.ts
       - .github/workflows/live-review-count.yml
       - deno.json
