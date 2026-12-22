@@ -190,13 +190,17 @@ Deno.test("every read of the attempt that succeeds is at one numbered block, and
     assertEquals(await count(OTHER), 94);
   });
   assertEquals(node.head.number, first + 2);
+  // Each attempt is pinned ten blocks behind its own latest block.
   const asked = node.askedAt!;
   const pinned = asked.filter((tag) => tag !== "pending");
-  assertEquals(pinned, [
-    hex(first),
-    ...[hex(first + 1), hex(first + 1), hex(first + 1)],
-    // The attempt that counted: its nonce and its three contract reads.
-    ...[hex(first + 2), hex(first + 2), hex(first + 2), hex(first + 2)],
+  const [one, two, three] = [first - 10, first - 9, first - 8].map(hex);
+  assertEquals(pinned.toSorted(), [
+    // The pinned block's header and the nonce read that failed.
+    ...[one, one],
+    // The header, the nonce and two contract reads, the second refused.
+    ...[two, two, two, two],
+    // The attempt that counted: the header, the nonce, three contract reads.
+    ...[three, three, three, three, three],
   ]);
   // Each attempt asked for the pending nonce again, next to its own block.
   assertEquals(asked.filter((tag) => tag === "pending").length, 3);
