@@ -10,7 +10,13 @@ const REQUEST_TIMEOUT_MS = 5000;
 export type ReputationLevel = "reputable" | "exemplary";
 
 export type ReviewerReputation =
-  | { ok: true; score: number; level: ReputationLevel }
+  | {
+    ok: true;
+    score: number;
+    level: ReputationLevel;
+    profileId: number | null;
+    xAccountIds: string[];
+  }
   | { ok: false; reason: string };
 
 export function levelForScore(score: number): ReputationLevel | null {
@@ -72,5 +78,56 @@ export async function getReviewerReputation(
     return { ok: false, reason: `Score is below ${MIN_SCORE}` };
   }
 
-  return { ok: true, score, level };
+  return {
+    ok: true,
+    score,
+    level,
+    profileId: toProfileId((data[0] as { profileId?: unknown })?.profileId),
+    xAccountIds: linkedXAccountIds(
+      (data[0] as { userkeys?: unknown })?.userkeys,
+    ),
+  };
+}
+
+const X_USERKEY_PREFIX = "service:x.com:";
+
+// An Ethos profile id from an Ethos API user record, or null when the record
+// has none (an X account that has not joined Ethos).
+export function toProfileId(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
+}
+
+// The X account ids listed in an Ethos API user record's userkeys.
+export function linkedXAccountIds(userkeys: unknown): string[] {
+  if (!Array.isArray(userkeys)) return [];
+  return userkeys
+    .filter((key): key is string =>
+      typeof key === "string" && key.startsWith(X_USERKEY_PREFIX)
+    )
+    .map((key) => key.slice(X_USERKEY_PREFIX.length));
+}
+
+export interface ReviewParty {
+  xAccountId: string; // the signed-in reviewer's X id, or the target's
+  profileId: number | null; // from the server's own Ethos API lookup
+  xAccountIds: string[]; // other X ids on the same Ethos record
+}
+
+export const SELF_REVIEW_ERROR = "You cannot leave a review for yourself.";
+
+// True when the target is the reviewer's own X account or sits on the
+// reviewer's own Ethos profile. Two records without a profile are different
+// people unless their X ids say otherwise.
+export function isSelfReview(
+  reviewer: ReviewParty,
+  target: ReviewParty,
+): boolean {
+  const reviewerIds = new Set([reviewer.xAccountId, ...reviewer.xAccountIds]);
+  const targetIds = [target.xAccountId, ...target.xAccountIds];
+  if (targetIds.some((id) => id !== "" && reviewerIds.has(id))) {
+    return true;
+  }
+  return reviewer.profileId !== null && reviewer.profileId === target.profileId;
 }
