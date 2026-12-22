@@ -540,17 +540,57 @@ export function alreadyKnown(error: unknown, depth = 0): boolean {
 }
 
 /**
- * The node already holds this review's transaction, so it may be posted
- * although no receipt was seen. What the person is told says so, and asks
- * them to look before sending it again. Not a 503: nothing should retry it.
+ * How far a review had got when it failed. A fixed list, so it is safe to
+ * log. From "send" on, the signed transaction may have left the server.
+ */
+export type ReviewStage =
+  | "route"
+  | "config"
+  | "count"
+  | "simulate"
+  | "send"
+  | "confirm"
+  | "confirmed";
+
+/**
+ * The review's transaction may be with the network although no receipt was
+ * seen: the node already holds it, or the send or the wait for confirmation
+ * failed in a way that proves nothing. What the person is told says so, and
+ * asks them to look before sending it again. Not a 503: nothing should
+ * retry it.
+ *
+ * Carries where it happened and a code from a known list, for the log.
+ * Never the error it came from: that can hold the signed transaction.
  */
 export class ReviewMaybeSentError extends Error {
   readonly status = 409;
 
-  constructor() {
+  constructor(
+    readonly stage: ReviewStage = "send",
+    readonly code: string = "ALREADY_KNOWN",
+  ) {
     super(
       "Your review may already have been sent. Please check the profile on Ethos before trying again.",
     );
     this.name = "ReviewMaybeSentError";
+  }
+}
+
+/** The one thing a person is told when a review fails for an unlisted reason. */
+export const REVIEW_NOT_POSTED_MESSAGE =
+  "Your review was not posted. Something went wrong on our side. Please try again later.";
+
+/**
+ * The review failed where it cannot have been posted: before anything was
+ * sent, or in a transaction that was confirmed as reverted. Like
+ * ReviewMaybeSentError it carries a stage and a known code and nothing of
+ * the error it came from.
+ */
+export class ReviewNotPostedError extends Error {
+  readonly status = 500;
+
+  constructor(readonly stage: ReviewStage, readonly code: string) {
+    super(REVIEW_NOT_POSTED_MESSAGE);
+    this.name = "ReviewNotPostedError";
   }
 }

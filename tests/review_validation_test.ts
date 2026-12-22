@@ -408,11 +408,14 @@ Deno.test("a review whose simulation fails is never sent", async () => {
 
     // The same holds when submitReview is called directly.
     world.calls.length = 0;
-    await assertRejects(
+    // What it throws says where it failed and nothing of the error itself.
+    const thrown = await assertRejects(
       () => world.chain.submitReview(reviewData()),
       Error,
-      "execution reverted",
+      "Your review was not posted.",
     );
+    assertEquals((thrown as { stage?: string }).stage, "simulate");
+    assert(!String(thrown.message).includes("execution reverted"));
     assertEquals(world.calls.map((call) => call.kind), ["simulate"]);
   });
 });
