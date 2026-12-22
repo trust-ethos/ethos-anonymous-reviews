@@ -31,3 +31,10 @@ jobs:
       # globstar would only match files exactly one folder deep.
       - run: deno check '**/*.ts' '**/*.tsx'
       - run: deno task test
+      # TEMPORARY, REMOVE BEFORE MERGE: this file must match main on the final head. Runs the real count 20 times,
+      # read-only, against https://mainnet.base.org (no secrets, no key, nothing signed or sent) and writes the result
+      # to the job summary and to notices on this check run. It can never fail the job.
+      - name: TEMPORARY live read-only proof of the review count
+        continue-on-error: true
+        timeout-minutes: 4
+        run: deno run -A scripts/prove_review_count.ts
