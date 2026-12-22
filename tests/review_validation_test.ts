@@ -189,10 +189,20 @@ async function withFakes<T>(
   const runner = {
     getAddress: () => Promise.resolve("0x" + "ab".repeat(20)),
     provider: {
-      getBlock: () => Promise.resolve(EMPTY_CHAIN_HEAD),
+      // An empty chain: every block has the head's time and no reviews.
+      getBlock: (tag: number | "latest") =>
+        Promise.resolve(
+          tag === "latest"
+            ? EMPTY_CHAIN_HEAD
+            : { ...EMPTY_CHAIN_HEAD, number: tag },
+        ),
       getTransactionCount: () => Promise.resolve(0),
       call: (tx: CallRequest) =>
-        answerAggregate3(tx, EMPTY_CHAIN_HEAD, () => null),
+        answerAggregate3(
+          tx,
+          { ...EMPTY_CHAIN_HEAD, number: tx.blockTag },
+          () => null,
+        ),
     },
   };
   reviewChain.connect = () =>

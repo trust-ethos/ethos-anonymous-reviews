@@ -45,8 +45,30 @@ export interface FakeChain {
   nonceReads?: number;
   /** True to answer the nth of those (from 1) with a JSON-RPC error. */
   failNonce?: (n: number) => boolean;
-  /** Every block a nonce or an eth_call was asked at, as the node got it. */
+  /**
+   * Every block a nonce, an eth_call or a numbered block's header was asked
+   * at, as the node got it.
+   */
   askedAt?: string[];
+}
+
+/**
+ * The block a request names, as the node has it: the head for a word like
+ * "latest", null for a number past the head. Base's 200 ms blocks: five
+ * share each second.
+ */
+function blockAt(
+  chain: FakeChain,
+  tag: unknown,
+): { number: number; timestamp: number } | null {
+  if (typeof tag !== "string" || !tag.startsWith("0x")) return chain.head;
+  const number = Number(tag);
+  if (number > chain.head.number) return null;
+  return {
+    number,
+    timestamp: chain.head.timestamp -
+      Math.floor((chain.head.number - number) / 5),
+  };
 }
 
 /** When review `id` was created: a minute apart, the newest an hour ago. */
@@ -62,12 +84,13 @@ let plain: string | undefined;
 async function ethCall(
   chain: FakeChain,
   tx: { to: string; data: string },
+  block: { number: number; timestamp: number },
 ): Promise<string> {
   const { ethers } = await import("ethers");
   const contract = new ethers.Interface(REVIEW_GETTERS);
   return await answerAggregate3(
-    { to: tx.to, data: tx.data, blockTag: chain.head.number },
-    chain.head,
+    { to: tx.to, data: tx.data, blockTag: block.number },
+    block,
     (_target, callData) => {
       const call = contract.parseTransaction({ data: callData });
       if (call?.name === "reviews") {
@@ -158,10 +181,14 @@ export async function answerRpc(
         }
       }
       return ok(hex(chain.nonce));
-    case "eth_getBlockByNumber":
+    case "eth_getBlockByNumber": {
+      if (params[0] !== "latest") chain.askedAt?.push(String(params[0]));
+      const block = blockAt(chain, params[0]);
+      // What a node answers for a block number it does not have.
+      if (!block) return ok(null);
       return ok({
-        number: hex(chain.head.number),
-        timestamp: hex(chain.head.timestamp),
+        number: hex(block.number),
+        timestamp: hex(block.timestamp),
         hash: "0x" + "11".repeat(32),
         parentHash: "0x" + "22".repeat(32),
         nonce: "0x0000000000000000",
@@ -173,6 +200,7 @@ export async function answerRpc(
         baseFeePerGas: "0x1",
         transactions: [],
       });
+    }
     case "eth_call": {
       chain.calls++;
       chain.askedAt?.push(String(params[1]));
@@ -186,7 +214,15 @@ export async function answerRpc(
           },
         };
       }
-      return ok(await ethCall(chain, params[0]));
+      const block = blockAt(chain, params[1]);
+      if (!block) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32000, message: `block not found: ${params[1]}` },
+        };
+      }
+      return ok(await ethCall(chain, params[0], block));
     }
     default:
       return {

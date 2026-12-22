@@ -195,9 +195,12 @@ async function withWorld<T>(fn: (world: World) => Promise<T>): Promise<T> {
   // The chain: block 60,000,000, a wallet at nonce 0 with no reviews.
   const head = { number: 60_000_000, timestamp: Math.floor(Date.now() / 1000) };
   const reader = {
-    getBlock: () => Promise.resolve(head),
+    // An empty chain: every block has the head's time and no reviews.
+    getBlock: (tag: number | "latest") =>
+      Promise.resolve(tag === "latest" ? head : { ...head, number: tag }),
     getTransactionCount: () => Promise.resolve(0),
-    call: (tx: CallRequest) => answerAggregate3(tx, head, () => null),
+    call: (tx: CallRequest) =>
+      answerAggregate3(tx, { ...head, number: tx.blockTag }, () => null),
   };
   const addReview = Object.assign(
     (..._args: unknown[]) => {

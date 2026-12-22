@@ -54,10 +54,30 @@ const MAX_END_SEARCH_READS = 4;
 
 // A count is taken at one numbered block, and Base's public RPC is several
 // nodes behind one address: the node asked for the nonce or the reviews at
-// that block may not have it yet, and says so ("block not found"). Then the
-// whole count is taken again from a new latest block after a short pause,
-// and after the third such answer it is refused. Each attempt is complete in
-// itself: nothing read in one is used in another, and no check is relaxed.
+// a block may not have it yet, and says so ("block not found"). Asked at the
+// latest block itself, that happened on about a third of all counts. So the
+// count is pinned to the block this many behind the latest one: its nonce,
+// its reviews and its clock are all that block's.
+//
+// The margin is for node lag only. It is never used to measure time: the 24
+// hours are counted from the pinned block's own timestamp. What it costs is
+// that a review which landed after the pinned block is not in the count yet;
+// the pending nonce is then ahead of the pinned block's, and the answer is
+// "busy" until the pinned block has passed it (see reserveReviewSlot).
+//
+// 10 blocks is 2 seconds at Base's 200 ms a block. Measured on 2026-12-22
+// from seven live runs of scripts/prove_review_count.ts against
+// mainnet.base.org (140 counts at the latest block): all 46 "block not
+// found" answers were to the first read after the latest block was learnt,
+// and none of the 272 contract reads that followed at the same block, 40 to
+// 150 ms later, was refused. A lagging node was a fraction of a second
+// behind, so 2 seconds is about ten times what was seen.
+export const PINNED_BLOCKS_BEHIND = 10;
+
+// A node may still lack the pinned block. Then the whole count is taken
+// again, pinned behind a new latest block, after a short pause, and after
+// the third such answer it is refused. Each attempt is complete in itself:
+// nothing read in one is used in another, and no check is relaxed.
 //
 // The pause is 300 ms, then 600 ms (900 ms at most). It must be longer than
 // the 250 ms for which an ethers provider repeats the answer to a request it
@@ -67,12 +87,12 @@ export const MAX_COUNT_ATTEMPTS = 3;
 const RETRY_PAUSE_MS = 300;
 
 /**
- * The most RPC requests one attempt at the count makes: the head block, the
- * nonce twice, the search for the end of the list, the newest ids if the
- * search did not already return them, and the reviews themselves. Usually
- * it is 5.
+ * The most RPC requests one attempt at the count makes: the latest block,
+ * the pinned block, the nonce twice, the search for the end of the list, the
+ * newest ids if the search did not already return them, and the reviews
+ * themselves. Usually it is 6.
  */
-export const MAX_READS_PER_ATTEMPT = 3 + MAX_END_SEARCH_READS + 1 + 1;
+export const MAX_READS_PER_ATTEMPT = 4 + MAX_END_SEARCH_READS + 1 + 1;
 /**
  * The most RPC requests one count makes: every attempt, each at its most.
  * A count that never meets a node without its block makes one attempt.
@@ -150,8 +170,9 @@ function unavailable(step: string, error?: unknown): ReviewCapError {
 type Head = { number: number; timestamp: number };
 
 /**
- * A read at the head block that the node refused, kept apart from an answer
- * that was read and found wrong: only the first can mean "no such block yet".
+ * A read at the pinned block (`head` below) that the node refused, kept apart
+ * from an answer that was read and found wrong: only the first can mean "no
+ * such block yet".
  */
 class NodeRefusal {
   constructor(readonly error: unknown) {}
@@ -205,7 +226,7 @@ export function missingBlock(error: unknown, depth = 0): boolean {
 }
 
 /**
- * Asks the review contract `questions` at the head block, in one RPC request.
+ * Asks the review contract `questions` at the pinned block, in one RPC request.
  * Each answer is the returned data, or null where the contract reverted the
  * way an array does for an index past its end. Throws on anything else: an
  * RPC error, an answer that does not decode, one taken at another block.
@@ -269,7 +290,7 @@ async function askAtHead(
 }
 
 /**
- * The wallet's newest reviews at the head block, newest first: at most
+ * The wallet's newest reviews at the pinned block, newest first: at most
  * MAX_REVIEWS_PER_DAY of them, each with the time it was created and what it
  * reviewed. Throws unless every part was read and fits together.
  */
@@ -395,13 +416,17 @@ async function newestReviews(
  * Counts the wallet's reviews over the last 24 hours and returns the nonce
  * the next review must be sent with, or throws a ReviewCapError.
  *
- * The nonce and the count are read at the same block. A transaction sent
- * with that nonce can only land if the wallet has sent nothing since, so the
- * count is still exact when it does: of two submissions racing for the last
- * slot, on one server or on two, the chain accepts one.
+ * The nonce and the count are read at the same block, PINNED_BLOCKS_BEHIND
+ * behind the latest one. A transaction sent with that nonce can only land if
+ * the wallet has sent nothing since that block, so the count is still exact
+ * when it does: of two submissions racing for the last slot, on one server
+ * or on two, the chain accepts one. A review that landed after the pinned
+ * block is not in the count, and has used that nonce: the pending nonce
+ * shows it ("busy"), and if a lagging node hides it there, the chain refuses
+ * the send. The caller must send with the returned nonce and no other.
  *
- * When the node does not have that block yet, the whole count is taken
- * again at a new latest block, MAX_COUNT_ATTEMPTS times at most. Nothing
+ * When the node does not have the pinned block, the whole count is taken
+ * again behind a new latest block, MAX_COUNT_ATTEMPTS times at most. Nothing
  * else is tried again: a cap and "busy" are answers, and any other failure
  * is refused at once.
  */
@@ -413,7 +438,7 @@ export async function reserveReviewSlot(
 ): Promise<number> {
   for (let attempt = 1;; attempt++) {
     try {
-      return await countAtLatestBlock(reader, wallet, contractAddress, target);
+      return await countAtPinnedBlock(reader, wallet, contractAddress, target);
     } catch (failure) {
       if (!(failure instanceof AttemptFailed)) throw failure;
       if (!failure.blockMissing || attempt >= MAX_COUNT_ATTEMPTS) {
@@ -427,33 +452,51 @@ export async function reserveReviewSlot(
 }
 
 /**
- * One attempt at the count, all of it at the latest block as one read gives
- * it. Returns the nonce, or throws a cap or "busy" (ReviewCapError), or
- * AttemptFailed when a read failed or an answer could not be trusted.
+ * One attempt at the count, all of it at one block: the one
+ * PINNED_BLOCKS_BEHIND behind the latest block as one read gives it (the
+ * first block, on a chain shorter than that). The latest block gives its
+ * number and nothing else. Returns the pinned block's nonce, or throws a cap
+ * or "busy" (ReviewCapError), or AttemptFailed when a read failed or an
+ * answer could not be trusted.
  */
-async function countAtLatestBlock(
+async function countAtPinnedBlock(
   reader: ChainReader,
   wallet: string,
   contractAddress: string,
   target: { service: string; account: string },
 ): Promise<number> {
-  let head: Head | null;
+  let latest: Head | null;
+  try {
+    latest = await reader.getBlock("latest");
+    if (!latest) throw new Error("no latest block");
+  } catch (error) {
+    throw new AttemptFailed("reading the latest block and nonce failed", error);
+  }
+  if (!Number.isSafeInteger(latest.number) || latest.number < 0) {
+    throw new AttemptFailed("latest block is not a number");
+  }
+  const pinned = Math.max(0, latest.number - PINNED_BLOCKS_BEHIND);
+
+  let head: Head;
   let nonce: number;
   let pendingNonce: number;
   try {
-    head = await reader.getBlock("latest");
-    if (!head) throw new Error("no latest block");
-    [nonce, pendingNonce] = await Promise.all([
-      atHead(reader.getTransactionCount(wallet, head.number)),
+    [head, nonce, pendingNonce] = await Promise.all([
+      atHead(
+        reader.getBlock(pinned).then((block) => {
+          // What a node answers for a block number it does not have.
+          if (!block) throw new Error("block not found");
+          return block;
+        }),
+      ),
+      atHead(reader.getTransactionCount(wallet, pinned)),
       reader.getTransactionCount(wallet, "pending"),
     ]);
   } catch (error) {
     throw new AttemptFailed("reading the latest block and nonce failed", error);
   }
-  if (
-    !Number.isSafeInteger(head.number) || !Number.isSafeInteger(head.timestamp)
-  ) {
-    throw new AttemptFailed("latest block is not a number");
+  if (head.number !== pinned || !Number.isSafeInteger(head.timestamp)) {
+    throw new AttemptFailed("pinned block is not the one asked for");
   }
   if (
     !Number.isSafeInteger(nonce) || nonce < 0 || !Number.isInteger(pendingNonce)
@@ -473,8 +516,8 @@ async function countAtLatestBlock(
     throw new AttemptFailed("reading the wallet's reviews failed", error);
   }
 
-  // Newest first, by the head block's own clock. Archived reviews count: an
-  // archived review was still posted.
+  // Newest first, by the pinned block's own clock. Archived reviews count:
+  // an archived review was still posted.
   let total = 0;
   let forTarget = 0;
   let newer = head.timestamp;

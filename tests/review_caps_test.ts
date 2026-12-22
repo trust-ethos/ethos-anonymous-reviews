@@ -78,6 +78,20 @@ class FakeChain {
   headUnreadable = false;
   nonceUnreadable = false;
   /**
+   * How many blocks the node that answers every numbered read is behind the
+   * one that answers "latest": it has no block newer than head - lag.
+   */
+  lag = 0;
+  /** True when the lagging node answers the pending nonce as well. */
+  pendingFromLaggingNode = false;
+  /**
+   * How many more blocks are made straight after a review is posted. Enough
+   * by default for the next count's pinned block to hold the review, as it
+   * does two seconds later: most tests that post twice are about the count,
+   * not about those two seconds. The tests that are set it to 0.
+   */
+  blocksAfterPost = 10;
+  /**
    * Set to make the nonce read at a numbered block fail; `read` counts those
    * reads from 1.
    */
@@ -138,6 +152,20 @@ class FakeChain {
     return this.reviews.filter((review) =>
       review.author === WALLET && review.account === account
     ).length;
+  }
+
+  /** The wallet's nonce as of `block`: each review it posted since took one. */
+  nonceAt(block: number): number {
+    return this.nonce -
+      this.reviews.filter((review) =>
+        review.author === WALLET && review.block > block
+      ).length;
+  }
+
+  /** Lets `blocks` more blocks be made, with nothing of the wallet's in them. */
+  pass(blocks: number) {
+    this.head += blocks;
+    this.headTimeMs += blocks * this.blockMs;
   }
 
   /** The contract's reviews as of `block`, oldest first, with their ids. */
@@ -202,29 +230,38 @@ class FakeChain {
     return {
       getBlock: (tag: number | "latest") => {
         this.requests.push(["getBlock", tag]);
-        if (this.headUnreadable || tag !== "latest") {
+        if (this.headUnreadable) {
           // Words a node could use; a failed read of "latest" is never
           // taken to mean a block is missing.
           return Promise.reject(new Error("rpc is down: block not found"));
         }
-        return Promise.resolve({
-          number: this.head,
-          timestamp: this.timeOf(this.head),
-        });
+        // The newest block comes from a node that has it. A node asked for
+        // a block number it does not have answers null.
+        const number = tag === "latest" ? this.head : tag;
+        if (tag !== "latest" && tag > this.head - this.lag) {
+          return Promise.resolve(null);
+        }
+        return Promise.resolve({ number, timestamp: this.timeOf(number) });
       },
       getTransactionCount: (address: string, tag: number | "pending") => {
         this.requests.push(["getTransactionCount", address, tag]);
         if (this.nonceUnreadable) {
           return Promise.reject(new Error("rpc is down"));
         }
-        if (tag !== "pending") {
-          const broken = this.breakNonce?.(++this.nonceReads);
-          if (broken) return Promise.reject(broken);
-          this.events.push("counted");
+        if (tag === "pending") {
+          return Promise.resolve(
+            this.pendingFromLaggingNode
+              ? this.nonceAt(this.head - this.lag)
+              : this.nonce + this.pending,
+          );
         }
-        return Promise.resolve(
-          tag === "pending" ? this.nonce + this.pending : this.nonce,
-        );
+        const broken = this.breakNonce?.(++this.nonceReads);
+        if (broken) return Promise.reject(broken);
+        if (tag > this.head - this.lag) {
+          return Promise.reject(new Error(`block not found: 0x${tag.toString(16)}`));
+        }
+        this.events.push("counted");
+        return Promise.resolve(this.nonceAt(tag));
       },
       call: async (tx: CallRequest) => {
         this.requests.push(["call", tx]);
@@ -236,7 +273,7 @@ class FakeChain {
           timestamp: this.timeOf(tx.blockTag),
         };
         await networkDelay();
-        if (tx.blockTag > this.head) throw new Error("unknown block");
+        if (tx.blockTag > this.head - this.lag) throw new Error("unknown block");
         const honest = await answerAggregate3(
           tx,
           block,
@@ -280,6 +317,7 @@ class FakeChain {
       });
       this.posted.push({ args, nonce });
       this.events.push("posted");
+      this.pass(this.blocksAfterPost);
       const hash = `0xfake${nonce}`;
       return Promise.resolve({
         hash,
@@ -543,7 +581,7 @@ const UNAVAILABLE = {
 // Base makes a block every 200 ms today and made one every 2 seconds before.
 const BLOCK_TIMES_MS = [200, 2_000];
 
-Deno.test("under both caps a review is posted with the wallet's nonce, at 200 ms blocks and at 2-second blocks, in 5 reads", async () => {
+Deno.test("under both caps a review is posted with the wallet's nonce, at 200 ms blocks and at 2-second blocks, in 6 reads", async () => {
   for (const blockMs of BLOCK_TIMES_MS) {
     await withWorld(async (world) => {
       const { fake, caps } = world;
@@ -561,7 +599,7 @@ Deno.test("under both caps a review is posted with the wallet's nonce, at 200 ms
       fake.seed(randomDigits(), 60, 40 * 24 * HOUR);
       // Other people's reviews in between are not the wallet's to count.
       fake.seed(targetXId, 40, 5 * HOUR, { author: STRANGER });
-      const head = fake.head;
+      const pinned = fake.head - caps.PINNED_BLOCKS_BEHIND;
 
       const result = await postReview(world);
       assertEquals(result.status, 200, `${blockMs} ms blocks`);
@@ -575,11 +613,13 @@ Deno.test("under both caps a review is posted with the wallet's nonce, at 200 ms
         service: "x.com",
       });
 
-      // The whole count: the head block, the nonce twice, one read to find
-      // the end of the wallet's list and one for the reviews. Every contract
-      // read is pinned to the head block the nonce was read at.
+      // The whole count: the latest block, the pinned block, the nonce twice,
+      // one read to find the end of the wallet's list and one for the
+      // reviews. Every contract read is at the pinned block the nonce was
+      // read at, ten behind the latest.
       const reads = fake.countReads() as Array<[string, ...unknown[]]>;
       assertEquals(reads.map(([kind]) => kind), [
+        "getBlock",
         "getBlock",
         "getTransactionCount",
         "getTransactionCount",
@@ -590,9 +630,12 @@ Deno.test("under both caps a review is posted with the wallet's nonce, at 200 ms
       for (const [kind, tx] of reads) {
         if (kind !== "call") continue;
         assertEquals((tx as CallRequest).to, MULTICALL3);
-        assertEquals((tx as CallRequest).blockTag, head);
+        assertEquals((tx as CallRequest).blockTag, pinned);
       }
-      assertEquals(reads[1][2], head);
+      assertEquals(reads[0][1], "latest");
+      assertEquals(reads[1][1], pinned);
+      assertEquals(reads[2][2], pinned);
+      assertEquals(reads[3][2], "pending");
       // Never more reviews than the wallet's cap, and none of the stranger's.
       assert(fake.reviewsRead <= caps.MAX_REVIEWS_PER_DAY);
 
@@ -669,8 +712,11 @@ Deno.test("the 26th review from the wallet in 24 hours gets a 429 for every targ
   });
 });
 
-Deno.test("a review 23 h 59 min old counts and one just over 24 hours old doesn't, by the head block's clock", async () => {
+Deno.test("a review 23 h 59 min old counts and one just over 24 hours old doesn't, by the pinned block's clock", async () => {
   for (const blockMs of BLOCK_TIMES_MS) {
+    // The seeds are placed from the latest block; the day is measured from
+    // the pinned block, which is this many seconds older.
+    const behind = 10 * blockMs / 1000;
     // Just over 24 hours: enough of them to break both caps, none counts.
     await withWorld(async (world) => {
       const { fake, caps } = world;
@@ -680,7 +726,7 @@ Deno.test("a review 23 h 59 min old counts and one just over 24 hours old doesn'
       fake.seed(
         targetXId,
         caps.MAX_REVIEWS_PER_TARGET_PER_DAY,
-        24 * HOUR + 2,
+        24 * HOUR + 2 + behind,
       );
 
       const result = await postReview(world);
@@ -698,8 +744,27 @@ Deno.test("a review 23 h 59 min old counts and one just over 24 hours old doesn'
       fake.seed(
         targetXId,
         caps.MAX_REVIEWS_PER_TARGET_PER_DAY,
-        23 * HOUR + 59 * MINUTE,
+        23 * HOUR + 59 * MINUTE + behind,
       );
+
+      const result = await postReview(world);
+      assertEquals(result.status, 429, `${blockMs} ms blocks`);
+      assertEquals(fake.posted, []);
+    });
+
+    // More than 24 hours before the latest block, less than 24 hours before
+    // the pinned one: they count. The day ends at the pinned block's own
+    // timestamp, not the latest block's and not a number of blocks back.
+    await withWorld(async (world) => {
+      const { fake, caps } = world;
+      fake.blockMs = blockMs;
+      assertEquals(caps.PINNED_BLOCKS_BEHIND * blockMs / 1000, behind);
+      const targetXId = world.addTarget("target_handle");
+      fake.seed(targetXId, caps.MAX_REVIEWS_PER_TARGET_PER_DAY, 24 * HOUR + 1);
+      const seeded = fake.reviews[0].block;
+      const pinned = fake.head - caps.PINNED_BLOCKS_BEHIND;
+      assert(fake.timeOf(fake.head) - fake.timeOf(seeded) > 24 * HOUR);
+      assert(fake.timeOf(pinned) - fake.timeOf(seeded) < 24 * HOUR);
 
       const result = await postReview(world);
       assertEquals(result.status, 429, `${blockMs} ms blocks`);
@@ -711,8 +776,8 @@ Deno.test("a review 23 h 59 min old counts and one just over 24 hours old doesn'
       const { fake } = world;
       fake.blockMs = blockMs;
       const targetXId = world.addTarget("target_handle");
-      fake.seed(targetXId, 1, 24 * HOUR + 2);
-      fake.seed(targetXId, 2, 23 * HOUR + 59 * MINUTE);
+      fake.seed(targetXId, 1, 24 * HOUR + 2 + behind);
+      fake.seed(targetXId, 2, 23 * HOUR + 59 * MINUTE + behind);
 
       assertEquals((await postReview(world)).status, 200);
     });
@@ -745,8 +810,9 @@ Deno.test("a wallet with no earlier reviews can post", async () => {
       assertEquals(result.status, 200);
       assertEquals(fake.posted.length, 1);
       assertEquals(fake.posted[0].nonce, nonce);
-      // Head, nonce twice, and one read that found the list empty.
-      assertEquals(fake.countReads().length, 4);
+      // Latest block, pinned block, nonce twice, and one read that found the
+      // list empty.
+      assertEquals(fake.countReads().length, 5);
       assertEquals(fake.reviewsRead, 0);
       assert(fake.pastTheEnd > 0);
     });
@@ -766,7 +832,7 @@ Deno.test("an index past the end of the wallet's list is the end of the list, no
     assertEquals(result.status, 200);
     assertEquals(fake.pastTheEnd, 4);
     assertEquals(fake.reviewsRead, caps.MAX_REVIEWS_PER_DAY);
-    assertEquals(fake.countReads().length, 5);
+    assertEquals(fake.countReads().length, 6);
 
     // And the count it led to was exact: the next one is the 4th.
     const next = await postReview(world);
@@ -1022,7 +1088,8 @@ Deno.test("a node that never has the block: 503 after 3 attempts, nothing simula
       assert(performance.now() - started < 2000, label);
       assertEquals(
         fake.requests.filter((request) =>
-          (request as unknown[])[0] === "getBlock"
+          (request as unknown[])[0] === "getBlock" &&
+          (request as unknown[])[1] === "latest"
         ).length,
         caps.MAX_COUNT_ATTEMPTS,
         label,
@@ -1048,21 +1115,56 @@ Deno.test("a node that never has the block: 503 after 3 attempts, nothing simula
 Deno.test("a review that lands while the count waits to try again is counted, and one still on its way answers busy", async () => {
   // The node lacks the block for the first attempt's reviews read. Before
   // the second attempt, another server's review of the same target lands.
-  const landsBetween = (fake: FakeChain, targetXId: string) => {
+  // `blocksAfter` more blocks are made before the second attempt begins.
+  const landsBetween = (
+    fake: FakeChain,
+    targetXId: string,
+    blocksAfter: number,
+  ) => {
     fake.breakCall = (read) => {
       if (read !== 2) return undefined;
       fake.nonce++;
-      fake.head++;
-      fake.headTimeMs += fake.blockMs;
+      fake.pass(1);
       fake.reviews.push({
         block: fake.head,
         author: WALLET,
         account: targetXId,
         archived: false,
       });
+      fake.pass(blocksAfter);
       return noBlockForCall();
     };
   };
+
+  // The second attempt's pinned block is older than the review that landed:
+  // its count would be one short. The pending nonce is ahead of the pinned
+  // block's, so the answer is busy, whether or not the review would have
+  // been within the cap. Nothing is simulated or sent.
+  for (const earlier of [1, 2]) {
+    await withWorld(async (world) => {
+      const { fake, caps } = world;
+      const targetXId = world.addTarget("target_handle");
+      fake.nonce = 5;
+      fake.seed(targetXId, earlier, 2 * HOUR);
+      landsBetween(fake, targetXId, caps.PINNED_BLOCKS_BEHIND - 2);
+      const first = fake.head - caps.PINNED_BLOCKS_BEHIND;
+
+      const result = await postReview(world);
+      assertEquals(result.status, 503);
+      assertStringIncludes(
+        JSON.stringify(result.body),
+        "Another review is being posted right now",
+      );
+      assertEquals(fake.posted, []);
+      assertEquals(sends(world), 0);
+      assert(!fake.events.includes("simulated"));
+      // The second attempt stopped at its nonces: no contract read.
+      const blocks = fake.requests.filter((request) =>
+        (request as unknown[])[0] === "call"
+      ).map((request) => (request as [string, CallRequest])[1].blockTag);
+      assertEquals(blocks, [first, first]);
+    });
+  }
 
   // It was the target's third of the day: the second attempt sees it at its
   // own block and refuses. Nothing of the first attempt is used.
@@ -1071,8 +1173,8 @@ Deno.test("a review that lands while the count waits to try again is counted, an
     const targetXId = world.addTarget("target_handle");
     fake.nonce = 5;
     fake.seed(targetXId, 2, 2 * HOUR);
-    landsBetween(fake, targetXId);
-    const first = fake.head;
+    landsBetween(fake, targetXId, world.caps.PINNED_BLOCKS_BEHIND);
+    const first = fake.head - world.caps.PINNED_BLOCKS_BEHIND;
 
     const result = await postReview(world);
     assertEquals(result.status, 429);
@@ -1081,7 +1183,8 @@ Deno.test("a review that lands while the count waits to try again is counted, an
     const blocks = fake.requests.filter((request) =>
       (request as unknown[])[0] === "call"
     ).map((request) => (request as [string, CallRequest])[1].blockTag);
-    assertEquals(blocks, [first, first, first + 1, first + 1]);
+    const second = first + 1 + world.caps.PINNED_BLOCKS_BEHIND;
+    assertEquals(blocks, [first, first, second, second]);
   });
 
   // Under the cap, the review is sent with the nonce of the second attempt's
@@ -1091,7 +1194,7 @@ Deno.test("a review that lands while the count waits to try again is counted, an
     const targetXId = world.addTarget("target_handle");
     fake.nonce = 5;
     fake.seed(targetXId, 1, 2 * HOUR);
-    landsBetween(fake, targetXId);
+    landsBetween(fake, targetXId, world.caps.PINNED_BLOCKS_BEHIND);
 
     const result = await postReview(world);
     assertEquals(result.status, 200);
@@ -1122,8 +1225,10 @@ Deno.test("a review that lands while the count waits to try again is counted, an
 
 Deno.test("only a missing block is taken again: a rate limit, a revert, a bad answer, a cap and 'busy' are answered at once", async () => {
   const attempts = (fake: FakeChain) =>
-    fake.requests.filter((request) => (request as unknown[])[0] === "getBlock")
-      .length;
+    fake.requests.filter((request) =>
+      (request as unknown[])[0] === "getBlock" &&
+      (request as unknown[])[1] === "latest"
+    ).length;
   const once: Record<string, [(fake: FakeChain) => void, number]> = {
     "a rate limit in the JSON body of the nonce read": [(fake) => {
       fake.breakNonce = () =>
@@ -1558,8 +1663,8 @@ Deno.test("the caps are named constants in one place and the existing per-review
     assertEquals(world.caps.MAX_REVIEWS_PER_DAY, 25);
     assertEquals(world.caps.CAP_WINDOW_SECONDS, 86_400);
     assertEquals(world.caps.MAX_COUNT_ATTEMPTS, 3);
-    assertEquals(world.caps.MAX_READS_PER_ATTEMPT, 9);
-    assertEquals(world.caps.MAX_COUNT_READS, 27);
+    assertEquals(world.caps.MAX_READS_PER_ATTEMPT, 10);
+    assertEquals(world.caps.MAX_COUNT_READS, 30);
 
     // The same person's fourth submission in five minutes is still refused
     // by the in-memory limit, before anything is asked of the chain.
@@ -1574,5 +1679,138 @@ Deno.test("the caps are named constants in one place and the existing per-review
     }
     assertEquals(statuses, [403, 403, 403, 429]);
     assertEquals(world.fake.requests, []);
+  });
+});
+
+Deno.test("a node that lacks the newest blocks but has the pinned one counts on the first attempt", async () => {
+  await withWorld(async (world) => {
+    const { fake, caps } = world;
+    const targetXId = world.addTarget("target_handle");
+    fake.seed(targetXId, 2, 2 * HOUR);
+    // Every numbered read is answered by a node 9 blocks behind the latest.
+    fake.lag = caps.PINNED_BLOCKS_BEHIND - 1;
+
+    const result = await postReview(world);
+    assertEquals(result.status, 200);
+    assertEquals(fake.posted.length, 1);
+    assertEquals(fake.posted[0].nonce, 93);
+    // One attempt: the latest block was asked for once.
+    assertEquals(
+      fake.requests.filter((request) =>
+        (request as unknown[])[0] === "getBlock" &&
+        (request as unknown[])[1] === "latest"
+      ).length,
+      1,
+    );
+    assertEquals(fake.events, ["counted", "simulated", "posted"]);
+    assert(!world.logs.some((line) => line.includes("count unavailable")));
+  });
+
+  // A node further behind than the margin lacks the pinned block: three
+  // attempts, then 503, and nothing is simulated or sent.
+  await withWorld(async (world) => {
+    const { fake, caps } = world;
+    world.addTarget("target_handle");
+    fake.lag = caps.PINNED_BLOCKS_BEHIND + 1;
+
+    const result = await postReview(world);
+    assertEquals(result.status, 503);
+    assertEquals(result.body, UNAVAILABLE);
+    assertEquals(
+      fake.requests.filter((request) =>
+        (request as unknown[])[0] === "getBlock" &&
+        (request as unknown[])[1] === "latest"
+      ).length,
+      caps.MAX_COUNT_ATTEMPTS,
+    );
+    assert(fake.requests.length <= caps.MAX_COUNT_READS);
+    assertEquals(fake.posted, []);
+    assertEquals(sends(world), 0);
+    assert(!fake.events.includes("simulated"));
+  });
+});
+
+Deno.test("a review that landed between the pinned block and the latest block: busy and nothing sent, or the old nonce and a lost send", async () => {
+  // Three blocks after a review lands, the pinned block is still older than
+  // it: the count there is one short, and the target is in fact at its cap.
+  const landed = async (world: World) => {
+    const { fake } = world;
+    const targetXId = world.addTarget("target_handle");
+    fake.seed(targetXId, world.caps.MAX_REVIEWS_PER_TARGET_PER_DAY - 1, HOUR);
+    fake.blocksAfterPost = 0;
+    assertEquals((await postReview(world)).status, 200);
+    fake.pass(3);
+    assertEquals(fake.nonce, 94);
+    assertEquals(fake.nonceAt(fake.head - world.caps.PINNED_BLOCKS_BEHIND), 93);
+    fake.events.length = 0;
+    return targetXId;
+  };
+
+  // The pending nonce (94) is ahead of the pinned block's (93): busy.
+  await withWorld(async (world) => {
+    const { fake } = world;
+    const targetXId = await landed(world);
+    const sent = sends(world);
+
+    const result = await postReview(world, "target_handle", world.addReviewer());
+    assertEquals(result.status, 503);
+    assertStringIncludes(
+      JSON.stringify(result.body),
+      "Another review is being posted right now",
+    );
+    assertEquals(fake.events, ["counted"]);
+    assertEquals(sends(world), sent);
+    assertEquals(fake.posted.length, 1);
+    assertEquals(fake.reviewsOf(targetXId), 3);
+
+    // Once the pinned block holds the review, the count is exact: the cap.
+    fake.pass(world.caps.PINNED_BLOCKS_BEHIND);
+    assertEquals(
+      (await postReview(world, "target_handle", world.addReviewer())).status,
+      429,
+    );
+  });
+
+  // The pending nonce comes from a node that has not seen the review either
+  // (93). The count is one short, and returns the pinned block's nonce, 93:
+  // the send carries it, the chain has already used it, and nothing posts.
+  await withWorld(async (world) => {
+    const { fake } = world;
+    const targetXId = await landed(world);
+    fake.lag = 5;
+    fake.pendingFromLaggingNode = true;
+
+    const result = await postReview(world, "target_handle", world.addReviewer());
+    assertEquals(result.status, 503);
+    assertEquals(fake.events, ["counted", "simulated", "refused"]);
+    const send = fake.requests.findLast((request) =>
+      (request as unknown[])[0] === "addReview"
+    ) as [string, unknown[]];
+    assertEquals((send[1][6] as { nonce: number }).nonce, 93);
+    assertEquals(fake.posted.length, 1);
+    assertEquals(fake.reviewsOf(targetXId), 3);
+  });
+});
+
+Deno.test("a chain shorter than the margin is counted at its first block, never a negative one", async () => {
+  await withWorld(async (world) => {
+    const { fake, caps } = world;
+    world.addTarget("target_handle");
+    fake.head = caps.PINNED_BLOCKS_BEHIND - 6;
+    fake.nonce = 0;
+
+    const result = await postReview(world);
+    assertEquals(result.status, 200);
+    assertEquals(fake.posted[0].nonce, 0);
+    const reads = fake.countReads() as Array<[string, ...unknown[]]>;
+    assertEquals(reads.slice(0, 4), [
+      ["getBlock", "latest"],
+      ["getBlock", 0],
+      ["getTransactionCount", WALLET, 0],
+      ["getTransactionCount", WALLET, "pending"],
+    ]);
+    for (const [kind, tx] of reads) {
+      if (kind === "call") assertEquals((tx as CallRequest).blockTag, 0);
+    }
   });
 });
