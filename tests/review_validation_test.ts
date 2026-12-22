@@ -253,14 +253,20 @@ Deno.test("a profile id in the request body changes nothing", async () => {
   // Own profile, body claims someone else's: still refused.
   const own = { ...directory, target_handle: directory[reviewerXId] };
   await withFakes(own, async (world) => {
-    const result = await postReview(reviewerXId, reviewBody({ profileId: 202 }));
+    const result = await postReview(
+      reviewerXId,
+      reviewBody({ profileId: 202 }),
+    );
     assertEquals(result.status, 403);
     assertEquals(world.calls, []);
   });
 
   // Someone else, body claims the reviewer's own profile: still accepted.
   await withFakes(directory, async (world) => {
-    const result = await postReview(reviewerXId, reviewBody({ profileId: 101 }));
+    const result = await postReview(
+      reviewerXId,
+      reviewBody({ profileId: 101 }),
+    );
     assertEquals(result.status, 200);
     const sent = world.calls.filter((call) => call.kind === "send");
     assertEquals(sent.length, 1);
@@ -429,7 +435,11 @@ Deno.test("a 2000-character review in non-Latin text or emoji is accepted and fi
     ["Arabic", "م".repeat(200), "مراجعة ".repeat(285) + "نعم!!"],
     ["Hindi", "स".repeat(200), "समीक्षा ".repeat(250)],
     ["emoji", "👍".repeat(100), "🎉".repeat(1000)],
-    ["quotes and line breaks", '"'.repeat(200), '"line"\n'.repeat(285) + "12345"],
+    [
+      "quotes and line breaks",
+      '"'.repeat(200),
+      '"line"\n'.repeat(285) + "12345",
+    ],
   ];
 
   for (const [label, comment, description] of fullLength) {
@@ -445,7 +455,9 @@ Deno.test("a 2000-character review in non-Latin text or emoji is accepted and fi
         submitReview,
       } = world.chain;
       const subjectXAccountId = randomDigits();
-      await submitReview(reviewData({ comment, description, subjectXAccountId }));
+      await submitReview(
+        reviewData({ comment, description, subjectXAccountId }),
+      );
 
       const sent = world.calls.find((call) => call.kind === "send");
       assert(sent, `${label} is sent`);
