@@ -573,7 +573,6 @@ Deno.test("a 2000-character review in non-Latin text or emoji is accepted and se
   }
 });
 
-
 // ---------------------------------------------------------------------------
 // Ways around the self-review check
 // ---------------------------------------------------------------------------
@@ -706,7 +705,9 @@ function selfReviewCases(): SelfReviewCase[] {
 }
 
 Deno.test("every way of reviewing yourself gets a 403 and never reaches the wallet", async () => {
-  for (const { name, reviewerXId, directory, twitterUsers } of selfReviewCases()) {
+  for (
+    const { name, reviewerXId, directory, twitterUsers } of selfReviewCases()
+  ) {
     await withFakes(directory, async (world) => {
       const result = await postReview(reviewerXId, reviewBody());
       assertEquals(result.status, 403, name);
@@ -747,17 +748,47 @@ Deno.test("isSelfReview compares X ids as text and never matches two missing ids
   });
   const asNumber = (id: number) => id as unknown as string;
 
-  assert(isSelfReview(party({ xAccountId: asNumber(123) }), party({ xAccountId: "123" })));
-  assert(isSelfReview(party({ xAccountId: "123" }), party({ xAccountId: asNumber(123) })));
-  assert(isSelfReview(party({ xAccountId: asNumber(123) }), party({ xAccountId: "9", xAccountIds: ["8", "123"] })));
-  assert(isSelfReview(party({ xAccountId: "1", userId: 5 }), party({ xAccountId: "2", userId: 5 })));
-  assert(isSelfReview(party({ xAccountId: "1", profileId: 5 }), party({ xAccountId: "2", profileId: 5 })));
+  assert(
+    isSelfReview(
+      party({ xAccountId: asNumber(123) }),
+      party({ xAccountId: "123" }),
+    ),
+  );
+  assert(
+    isSelfReview(
+      party({ xAccountId: "123" }),
+      party({ xAccountId: asNumber(123) }),
+    ),
+  );
+  assert(
+    isSelfReview(
+      party({ xAccountId: asNumber(123) }),
+      party({ xAccountId: "9", xAccountIds: ["8", "123"] }),
+    ),
+  );
+  assert(
+    isSelfReview(
+      party({ xAccountId: "1", userId: 5 }),
+      party({ xAccountId: "2", userId: 5 }),
+    ),
+  );
+  assert(
+    isSelfReview(
+      party({ xAccountId: "1", profileId: 5 }),
+      party({ xAccountId: "2", profileId: 5 }),
+    ),
+  );
 
   // Missing ids on both sides are not the same person.
   assert(!isSelfReview(party({ xAccountId: "1" }), party({ xAccountId: "2" })));
   assert(!isSelfReview(party(), party()));
   // A user id is not a profile id.
-  assert(!isSelfReview(party({ xAccountId: "1", userId: 5 }), party({ xAccountId: "2", profileId: 5 })));
+  assert(
+    !isSelfReview(
+      party({ xAccountId: "1", userId: 5 }),
+      party({ xAccountId: "2", profileId: 5 }),
+    ),
+  );
 });
 
 Deno.test("a reviewer whose identity cannot be established is refused before the target is looked up", async () => {
@@ -828,32 +859,38 @@ Deno.test("a self-review refusal writes no log line of its own and none naming t
     score: 1800,
     userkeys: [`service:x.com:${first}`, `service:x.com:${second}`],
   };
-  await withFakes({ [second]: record, target_handle: record }, async (world) => {
-    const result = await postReview(second, reviewBody());
-    assertEquals(result.status, 403);
-    assertEquals(result.body, { error: SELF_REVIEW_ERROR });
+  await withFakes(
+    { [second]: record, target_handle: record },
+    async (world) => {
+      const result = await postReview(second, reviewBody());
+      assertEquals(result.status, 403);
+      assertEquals(result.body, { error: SELF_REVIEW_ERROR });
 
-    // The request logged exactly what an ordinary review logs up to the
-    // check, then stopped: the refusal added no line.
-    const logged = shape(world.logs);
-    assert(logged.length > 0 && logged.length < ordinaryLogs.length);
-    assertEquals(logged, ordinaryLogs.slice(0, logged.length));
+      // The request logged exactly what an ordinary review logs up to the
+      // check, then stopped: the refusal added no line.
+      const logged = shape(world.logs);
+      assert(logged.length > 0 && logged.length < ordinaryLogs.length);
+      assertEquals(logged, ordinaryLogs.slice(0, logged.length));
 
-    // And no line names the signed-in person or carries one of their ids.
-    const reviewer = [
-      second,
-      "reviewer_handle",
-      "Signed In Name",
-      String(record.id),
-      String(record.profileId),
-    ];
-    for (const line of world.logs) {
-      for (const secret of reviewer) {
-        assert(!line.includes(secret), `a log line contains ${secret}`);
+      // And no line names the signed-in person or carries one of their ids.
+      const reviewer = [
+        second,
+        "reviewer_handle",
+        "Signed In Name",
+        String(record.id),
+        String(record.profileId),
+      ];
+      for (const line of world.logs) {
+        for (const secret of reviewer) {
+          assert(!line.includes(secret), `a log line contains ${secret}`);
+        }
+        assert(
+          !/self|yourself|own (x|ethos|profile|account)/i.test(line),
+          line,
+        );
       }
-      assert(!/self|yourself|own (x|ethos|profile|account)/i.test(line), line);
-    }
-  });
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -931,7 +968,9 @@ Deno.test("a target that is not an X handle gets a 400 on the slash route and no
 });
 
 Deno.test("a slash request for a normal handle reaches Discord and pings nobody", async () => {
-  for (const handle of ["target_handle", "VitalikButerin", "a", "x_15_chars_long"]) {
+  for (
+    const handle of ["target_handle", "VitalikButerin", "a", "x_15_chars_long"]
+  ) {
     const { reviewerXId, directory } = people();
     await withFakes(directory, async (world) => {
       const result = await postSlash(
