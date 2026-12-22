@@ -196,11 +196,8 @@ async function withFakes<T>(
     },
   };
   reviewChain.connect = () =>
-    ({
-      addReview,
-      runner,
-      interface: { fragments: [] },
-    }) as unknown as ReturnType<typeof realConnect>;
+    ({ addReview, runner, interface: { fragments: [] } }) as unknown as
+      ReturnType<typeof realConnect>;
 
   try {
     return await fn(world);
