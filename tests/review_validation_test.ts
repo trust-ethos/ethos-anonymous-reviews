@@ -30,6 +30,10 @@ import {
   utf8ByteLength,
   validateReviewContent,
 } from "../utils/security.ts";
+import { answerAggregate3, type CallRequest } from "./fake_multicall.ts";
+
+/** The head of the empty fake chain the daily caps count from here. */
+const EMPTY_CHAIN_HEAD = { number: 100, timestamp: 1_700_000_000 };
 
 type Post = (req: Request) => Response | Promise<Response>;
 
@@ -185,9 +189,10 @@ async function withFakes<T>(
   const runner = {
     getAddress: () => Promise.resolve("0x" + "ab".repeat(20)),
     provider: {
-      getBlock: () => Promise.resolve({ number: 100, timestamp: 1_700_000_000 }),
+      getBlock: () => Promise.resolve(EMPTY_CHAIN_HEAD),
       getTransactionCount: () => Promise.resolve(0),
-      getLogs: () => Promise.resolve([]),
+      call: (tx: CallRequest) =>
+        answerAggregate3(tx, EMPTY_CHAIN_HEAD, () => null),
     },
   };
   reviewChain.connect = () =>
