@@ -13,6 +13,7 @@ import {
   type SecureSession 
 } from "../../../utils/security.ts";
 import { sendSimpleDiscordNotification } from "../../../utils/discord.ts";
+import { ReviewCapError } from "../../../utils/review_caps.ts";
 import {
   getReviewerReputation,
   isSelfReview,
@@ -427,6 +428,16 @@ export const handler: Handlers = {
       });
 
     } catch (error) {
+      // A daily cap was reached (429) or the count could not be trusted
+      // (503). Nothing was posted. The reason is all that is logged.
+      if (error instanceof ReviewCapError) {
+        console.log("⛔ Review not posted:", error.reason);
+        return new Response(JSON.stringify({ error: error.message }), {
+          status: error.status,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
       console.error("❌ Secure review submission error:", error);
       
       let errorMessage = "Failed to submit review";

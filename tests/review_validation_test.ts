@@ -30,6 +30,10 @@ import {
   utf8ByteLength,
   validateReviewContent,
 } from "../utils/security.ts";
+import { answerAggregate3, type CallRequest } from "./fake_multicall.ts";
+
+/** The head of the empty fake chain the daily caps count from here. */
+const EMPTY_CHAIN_HEAD = { number: 100, timestamp: 1_700_000_000 };
 
 type Post = (req: Request) => Response | Promise<Response>;
 
@@ -180,10 +184,20 @@ async function withFakes<T>(
       ? Promise.reject(world.simulationError)
       : Promise.resolve();
   };
+  // A chain with no past reviews and nothing pending, so the daily caps
+  // (tests/review_caps_test.ts) never get in the way here.
+  const runner = {
+    getAddress: () => Promise.resolve("0x" + "ab".repeat(20)),
+    provider: {
+      getBlock: () => Promise.resolve(EMPTY_CHAIN_HEAD),
+      getTransactionCount: () => Promise.resolve(0),
+      call: (tx: CallRequest) =>
+        answerAggregate3(tx, EMPTY_CHAIN_HEAD, () => null),
+    },
+  };
   reviewChain.connect = () =>
-    ({ addReview, interface: { fragments: [] } }) as unknown as ReturnType<
-      typeof realConnect
-    >;
+    ({ addReview, runner, interface: { fragments: [] } }) as unknown as
+      ReturnType<typeof realConnect>;
 
   try {
     return await fn(world);
@@ -365,7 +379,13 @@ Deno.test("a review of someone else goes through with the explicit gas limit", a
       assertEquals(call.args.length, 7);
       assertEquals(call.args[3], "A fair title");
       assertEquals(call.args[5], { account: targetXId, service: "x.com" });
-      assertEquals(call.args[6], { gasLimit: world.chain.REVIEW_GAS_LIMIT });
+      // The send also carries the wallet's nonce from the daily-cap count.
+      assertEquals(
+        call.args[6],
+        call.kind === "send"
+          ? { gasLimit: world.chain.REVIEW_GAS_LIMIT, nonce: 0 }
+          : { gasLimit: world.chain.REVIEW_GAS_LIMIT },
+      );
     }
   });
 });
@@ -600,9 +620,9 @@ Deno.test("a 2000-character review in non-Latin text or emoji is accepted and fi
         string,
         string,
         unknown,
-        { gasLimit: number },
+        { gasLimit: number; nonce: number },
       ];
-      assertEquals(overrides, { gasLimit: REVIEW_GAS_LIMIT });
+      assertEquals(overrides, { gasLimit: REVIEW_GAS_LIMIT, nonce: 0 });
       assertEquals(sentComment, comment);
       assert(JSON.parse(metadata).description.endsWith(description), label);
 

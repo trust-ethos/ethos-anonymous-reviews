@@ -5,6 +5,12 @@ import {
   utf8ByteLength,
   validateReviewContent,
 } from "./security.ts";
+import {
+  type ChainReader,
+  lostNonceRace,
+  reserveReviewSlot,
+  ReviewCapError,
+} from "./review_caps.ts";
 
 // Environment configuration
 export interface BlockchainConfig {
@@ -225,6 +231,22 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
       metadata,
       attestationDetails,
     ];
+
+    // Daily caps, counted from the wallet's own public reviews (see
+    // utils/review_caps.ts). The count comes with the wallet's nonce at the
+    // block it was taken; sending with that nonce means this review can only
+    // land if the wallet has posted nothing since the count.
+    const signer = contract.runner as ethers.Signer | null;
+    const reader = signer?.provider as ChainReader | null | undefined;
+    if (!signer || !reader) {
+      throw new ReviewCapError("count-unavailable");
+    }
+    const nonce = await reserveReviewSlot(
+      reader,
+      await signer.getAddress(),
+      config.contractAddress,
+      attestationDetails,
+    );
     const overrides = { gasLimit: REVIEW_GAS_LIMIT };
 
     // A fixed gas limit skips the gas estimate that used to stop a failing
@@ -233,7 +255,7 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
     await contract.addReview.staticCall(...args, overrides);
 
     // Submit transaction
-    const tx = await contract.addReview(...args, overrides);
+    const tx = await contract.addReview(...args, { ...overrides, nonce });
     
     console.log("📝 Transaction submitted, waiting for confirmation...", tx.hash);
     
@@ -314,6 +336,11 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
       reviewId
     };
   } catch (error) {
+    // A cap refusal, or a failed count, goes to the caller as it is.
+    if (error instanceof ReviewCapError) throw error;
+    // Another transaction from the wallet took the nonce first: this review
+    // was not posted and the count it passed is out of date.
+    if (lostNonceRace(error)) throw new ReviewCapError("busy");
     console.error("Blockchain submission error:", error);
     throw new Error(`Failed to submit review to blockchain: ${error instanceof Error ? error.message : String(error)}`);
   }

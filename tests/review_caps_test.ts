@@ -1,0 +1,1082 @@
+// The daily caps on what the app wallet posts: per review target and in
+// total, counted from the review contract's own list of the wallet's reviews
+// and the time each was created.
+//
+// Nothing here leaves the process. The environment, fetch (the Ethos API) and
+// the chain are replaced for the length of each test: the fake chain below
+// keeps a nonce, a head block, a block time and the contract's public
+// reviews, answers the same questions the real contract does (through a fake
+// Multicall3, tests/fake_multicall.ts), and takes a "transaction" only when
+// it carries the wallet's current nonce, as the real chain does. No
+// transaction is ever built, signed or sent.
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "$std/assert/mod.ts";
+import type { ReviewData } from "../utils/blockchain.ts";
+import { createSecureSession, generateCSRFToken } from "../utils/security.ts";
+import {
+  answerAggregate3,
+  type CallRequest,
+  MULTICALL3,
+  reverted,
+} from "./fake_multicall.ts";
+
+// utils/blockchain.ts and utils/review_caps.ts are loaded inside withWorld,
+// never at the top of this file: the libraries behind them read the
+// environment as they load, which the test task does not allow until
+// Deno.env.get has been replaced.
+type Blockchain = typeof import("../utils/blockchain.ts");
+type Caps = typeof import("../utils/review_caps.ts");
+type Ethers = typeof import("ethers").ethers;
+
+type Post = (req: Request) => Response | Promise<Response>;
+
+/** A made-up wallet address. Nothing is ever signed for it. */
+const WALLET = "0x" + "ab".repeat(20);
+/** Someone else who posts reviews on the same contract. */
+const STRANGER = "0x" + "cd".repeat(20);
+/** The review contract's public address on Base (utils/blockchain.ts). */
+const REVIEW_CONTRACT = "0x6D3A8Fd5cF89f9a429BFaDFd970968F646AFF325";
+/** The two public getters the count reads, from EthosReview.sol. */
+const REVIEW_GETTERS = [
+  "function reviewIdsByAuthorAddress(address, uint256) view returns (uint256)",
+  "function reviews(uint256) view returns (bool archived, uint8 score, address author, address subject, uint256 reviewId, uint256 createdAt, string comment, string metadata, tuple(string account, string service) attestationDetails)",
+];
+
+const MINUTE = 60;
+const HOUR = 60 * MINUTE;
+
+// The harness below replaces setTimeout; the fake chain keeps the real one so
+// its answers take a moment to arrive, as a network's do. Without that, one
+// submission would run from start to finish before the next one began.
+const realSetTimeout = globalThis.setTimeout;
+function networkDelay(): Promise<void> {
+  return new Promise((resolve) => realSetTimeout(resolve, 5));
+}
+
+interface FakeReview {
+  block: number;
+  author: string;
+  account: string;
+  archived: boolean;
+}
+
+/** The public chain, as far as the caps can see it. */
+class FakeChain {
+  head = 60_000_000;
+  headTimeMs = Math.floor(Date.now() / 1000) * 1000;
+  /** Base today: a block every 200 ms. Tests also run it at 2 seconds. */
+  blockMs = 200;
+  nonce = 93;
+  /** Transactions from the wallet that are sent but not yet in a block. */
+  pending = 0;
+  /** Every review on the contract, the wallet's and other people's. */
+  reviews: FakeReview[] = [];
+  headUnreadable = false;
+  nonceUnreadable = false;
+  /**
+   * Set to make an eth_call fail or lie. `read` counts the count's eth_calls
+   * from 1; `honest` is what the chain would have answered.
+   */
+  breakCall?: (
+    read: number,
+    honest: string,
+    tx: CallRequest,
+  ) => unknown;
+  /** Set to change a review as the contract returns it. */
+  tamper?: (review: unknown[]) => void;
+
+  /** Everything any code asked of the chain or sent to it. */
+  requests: unknown[] = [];
+  /** How many eth_calls have been made. */
+  calls = 0;
+  /** How many times the id list was asked for a place past its end. */
+  pastTheEnd = 0;
+  /** How many reviews were read in full. */
+  reviewsRead = 0;
+  /** "counted", "simulated", "posted" and "refused", in the order they happened. */
+  events: string[] = [];
+  posted: Array<{ args: unknown[]; nonce: unknown }> = [];
+
+  constructor(private readonly ethers: Ethers) {}
+
+  /** The Unix time of a block, in whole seconds as the chain has it. */
+  timeOf(block: number): number {
+    return Math.floor(
+      (this.headTimeMs - (this.head - block) * this.blockMs) / 1000,
+    );
+  }
+
+  /** Adds `count` past reviews of an X account, `secondsAgo` before the head. */
+  seed(
+    account: string,
+    count: number,
+    secondsAgo: number,
+    options: { author?: string; archived?: boolean } = {},
+  ) {
+    for (let i = 0; i < count; i++) {
+      this.reviews.push({
+        block: this.head - Math.round(secondsAgo * 1000 / this.blockMs),
+        author: options.author ?? WALLET,
+        account,
+        archived: options.archived ?? false,
+      });
+    }
+  }
+
+  reviewsOf(account: string): number {
+    return this.reviews.filter((review) =>
+      review.author === WALLET && review.account === account
+    ).length;
+  }
+
+  /** The contract's reviews as of `block`, oldest first, with their ids. */
+  private at(block: number) {
+    return this.reviews
+      .filter((review) => review.block <= block)
+      .sort((a, b) => a.block - b.block)
+      .map((review, i) => ({ ...review, id: 600_000n + BigInt(i) }));
+  }
+
+  /** What the review contract answers at `block`; null is a revert. */
+  private answer(block: number, target: string, callData: string) {
+    if (target.toLowerCase() !== REVIEW_CONTRACT.toLowerCase()) return null;
+    const getters = new this.ethers.Interface(REVIEW_GETTERS);
+    const call = getters.parseTransaction({ data: callData });
+    const reviews = this.at(block);
+    if (call?.name === "reviewIdsByAuthorAddress") {
+      const mine = reviews.filter((review) =>
+        review.author.toLowerCase() === String(call.args[0]).toLowerCase()
+      );
+      const place = Number(call.args[1]);
+      if (place >= mine.length) {
+        this.pastTheEnd++;
+        return null;
+      }
+      return getters.encodeFunctionResult(call.name, [mine[place].id]);
+    }
+    if (call?.name === "reviews") {
+      this.reviewsRead++;
+      const review = reviews.find((r) => r.id === call.args[0]);
+      const row: unknown[] = review
+        ? [
+          review.archived,
+          2,
+          review.author,
+          this.ethers.ZeroAddress,
+          review.id,
+          this.timeOf(review.block),
+          "An earlier title",
+          JSON.stringify({ description: "An earlier description." }),
+          [review.account, "x.com"],
+        ]
+        // A mapping answers zeros for an id it does not have.
+        : [
+          false,
+          0,
+          this.ethers.ZeroAddress,
+          this.ethers.ZeroAddress,
+          0,
+          0,
+          "",
+          "",
+          ["", ""],
+        ];
+      this.tamper?.(row);
+      return getters.encodeFunctionResult(call.name, row);
+    }
+    return null;
+  }
+
+  reader() {
+    return {
+      getBlock: (tag: number | "latest") => {
+        this.requests.push(["getBlock", tag]);
+        if (this.headUnreadable || tag !== "latest") {
+          return Promise.reject(new Error("rpc is down"));
+        }
+        return Promise.resolve({
+          number: this.head,
+          timestamp: this.timeOf(this.head),
+        });
+      },
+      getTransactionCount: (address: string, tag: number | "pending") => {
+        this.requests.push(["getTransactionCount", address, tag]);
+        if (this.nonceUnreadable) {
+          return Promise.reject(new Error("rpc is down"));
+        }
+        if (tag !== "pending") this.events.push("counted");
+        return Promise.resolve(
+          tag === "pending" ? this.nonce + this.pending : this.nonce,
+        );
+      },
+      call: async (tx: CallRequest) => {
+        this.requests.push(["call", tx]);
+        const read = ++this.calls;
+        // Answered from the chain as it was at the block that was asked for,
+        // whatever has been posted since.
+        const block = {
+          number: tx.blockTag,
+          timestamp: this.timeOf(tx.blockTag),
+        };
+        await networkDelay();
+        if (tx.blockTag > this.head) throw new Error("unknown block");
+        const honest = await answerAggregate3(
+          tx,
+          block,
+          (target, callData) => this.answer(tx.blockTag, target, callData),
+        );
+        const broken = this.breakCall?.(read, honest, tx);
+        if (broken instanceof Error) throw broken;
+        return (broken ?? honest) as string;
+      },
+    };
+  }
+
+  /** The requests the count made: everything before the simulation. */
+  countReads(): unknown[] {
+    const end = this.requests.findIndex((request) =>
+      (request as unknown[])[0] === "simulate"
+    );
+    return end === -1 ? this.requests : this.requests.slice(0, end);
+  }
+
+  /** Stands in for the review contract bound to the app wallet. */
+  contract() {
+    const addReview = (...args: unknown[]) => {
+      this.requests.push(["addReview", args]);
+      const { nonce } = args[6] as { nonce?: number };
+      const target = args[5] as { account: string; service: string };
+      if (nonce !== this.nonce) {
+        this.events.push("refused");
+        return Promise.reject(
+          Object.assign(new Error("nonce too low"), { code: "NONCE_EXPIRED" }),
+        );
+      }
+      this.nonce++;
+      this.head++;
+      this.headTimeMs += this.blockMs;
+      this.reviews.push({
+        block: this.head,
+        author: WALLET,
+        account: target.account,
+        archived: false,
+      });
+      this.posted.push({ args, nonce });
+      this.events.push("posted");
+      const hash = `0xfake${nonce}`;
+      return Promise.resolve({
+        hash,
+        wait: () => Promise.resolve({ confirmations: 3, hash, logs: [] }),
+      });
+    };
+    addReview.staticCall = (...args: unknown[]) => {
+      this.requests.push(["simulate", args]);
+      this.events.push("simulated");
+      return Promise.resolve();
+    };
+    return {
+      addReview,
+      interface: { fragments: [] },
+      runner: {
+        provider: this.reader(),
+        getAddress: () => Promise.resolve(WALLET),
+      },
+    };
+  }
+}
+
+interface EthosRecord {
+  id: number;
+  profileId: number;
+  score: number;
+  userkeys: string[];
+}
+
+interface World {
+  chain: Blockchain;
+  caps: Caps;
+  fake: FakeChain;
+  /** Every console line the code under test wrote, as text. */
+  logs: string[];
+  /** Adds a handle the fake Ethos API knows and returns its X id. */
+  addTarget(handle: string): string;
+  /** Adds another reviewer in good standing and returns their X id. */
+  addReviewer(): string;
+  reviewerXId: string;
+}
+
+function randomDigits(): string {
+  return String(crypto.getRandomValues(new Uint32Array(2)).join(""));
+}
+
+function randomSecret(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(48));
+  return Array.from(bytes, (b) => (b % 36).toString(36)).join("");
+}
+
+/**
+ * Runs `fn` with the environment, fetch, timers, console and the review
+ * contract replaced, a reviewer in good standing and one target,
+ * "target_handle".
+ */
+async function withWorld<T>(fn: (world: World) => Promise<T>): Promise<T> {
+  const real = {
+    envGet: Deno.env.get,
+    fetch: globalThis.fetch,
+    setTimeout: globalThis.setTimeout,
+    log: console.log,
+    error: console.error,
+    warn: console.warn,
+    info: console.info,
+    debug: console.debug,
+  };
+  const env: Record<string, string> = {
+    SESSION_SECRET: randomSecret(),
+    // Never used to sign: reviewChain.connect is replaced below.
+    MAINNET_PRIVATE_KEY: randomSecret(),
+  };
+  Deno.env.get = (key: string) => env[key];
+
+  let chain: Blockchain;
+  let caps: Caps;
+  let ethers: Ethers;
+  try {
+    chain = await import("../utils/blockchain.ts");
+    caps = await import("../utils/review_caps.ts");
+    ethers = (await import("ethers")).ethers;
+  } catch (error) {
+    Deno.env.get = real.envGet;
+    throw error;
+  }
+  const realConnect = chain.reviewChain.connect;
+  const fake = new FakeChain(ethers);
+  chain.reviewChain.connect = () =>
+    fake.contract() as unknown as ReturnType<typeof realConnect>;
+
+  const reviewerXId = randomDigits();
+  const directory: Record<string, EthosRecord> = {
+    [reviewerXId]: {
+      id: 11,
+      profileId: 101,
+      score: 1800,
+      userkeys: [`service:x.com:${reviewerXId}`],
+    },
+  };
+  const logs: string[] = [];
+  const capture = (...args: unknown[]) => {
+    logs.push(
+      args.map((arg) => typeof arg === "string" ? arg : Deno.inspect(arg))
+        .join(" "),
+    );
+  };
+  console.log = capture;
+  console.error = capture;
+  console.warn = capture;
+  console.info = capture;
+  console.debug = capture;
+  // The CSRF and nonce stores schedule hour-long clean-ups; skip them.
+  globalThis.setTimeout = (() => 0) as unknown as typeof setTimeout;
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url === "https://api.ethos.network/api/v2/users/by/x") {
+      const [key] = JSON.parse(String(init?.body)).accountIdsOrUsernames;
+      const record = directory[key];
+      return Promise.resolve(Response.json(record ? [record] : []));
+    }
+    return Promise.reject(new Error(`unexpected request to ${url}`));
+  }) as typeof fetch;
+
+  const world: World = {
+    chain,
+    caps,
+    fake,
+    logs,
+    reviewerXId,
+    addReviewer() {
+      const xId = randomDigits();
+      directory[xId] = {
+        id: 1000 + Object.keys(directory).length,
+        profileId: 2000 + Object.keys(directory).length,
+        score: 1800,
+        userkeys: [`service:x.com:${xId}`],
+      };
+      return xId;
+    },
+    addTarget(handle: string) {
+      const xId = randomDigits();
+      directory[handle] = {
+        id: 1000 + Object.keys(directory).length,
+        profileId: 2000 + Object.keys(directory).length,
+        score: 1500,
+        userkeys: [`service:x.com:${xId}`],
+      };
+      return xId;
+    },
+  };
+
+  try {
+    return await fn(world);
+  } finally {
+    Deno.env.get = real.envGet;
+    globalThis.fetch = real.fetch;
+    globalThis.setTimeout = real.setTimeout;
+    chain.reviewChain.connect = realConnect;
+    console.log = real.log;
+    console.error = real.error;
+    console.warn = real.warn;
+    console.info = real.info;
+    console.debug = real.debug;
+  }
+}
+
+/**
+ * Posts a review of `handle` through the real route. Each call signs in as a
+ * different person unless told otherwise, so the existing per-reviewer limit
+ * (3 every 5 minutes, in memory) never gets in the way of these tests.
+ */
+async function postReview(
+  world: World,
+  handle = "target_handle",
+  reviewerXId = world.reviewerXId,
+) {
+  const cookie = await createSecureSession({
+    user: {
+      id: reviewerXId,
+      name: "Signed In Name",
+      username: "reviewer_handle",
+    },
+    expiresAt: Date.now() + 60_000,
+  });
+  const { handler } = await import("../routes/api/reviews/submit.ts");
+  const response = await (handler as { POST: Post }).POST(
+    new Request("http://localhost:8000/api/reviews/submit", {
+      method: "POST",
+      headers: {
+        origin: "http://localhost:8000",
+        cookie: `twitter_session=${cookie}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        profileId: 1,
+        profileUsername: handle,
+        title: "A fair title",
+        description: "A fair description.",
+        sentiment: "positive",
+        csrfToken: generateCSRFToken(),
+        requestNonce: crypto.randomUUID(),
+      }),
+    }),
+  );
+  return { status: response.status, body: await response.json() };
+}
+
+function reviewData(subjectXAccountId: string): ReviewData {
+  return {
+    score: 2,
+    subjectAddress: "0x0000000000000000000000000000000000000000",
+    comment: "A fair title",
+    description: "A fair description.",
+    reviewerUsername: "reviewer_handle",
+    subjectXAccountId,
+  };
+}
+
+/**
+ * Fails if anything the caps read, sent, logged or answered names the
+ * reviewer: the X id, the handle, the display name, or a hash of them.
+ */
+async function assertNothingAboutTheReviewer(
+  world: World,
+  answers: unknown[],
+) {
+  const { ethers } = await import("ethers");
+  const haystack = JSON.stringify([
+    world.fake.requests,
+    world.fake.posted,
+    world.logs,
+    answers,
+  ]).toLowerCase();
+  for (
+    const value of [world.reviewerXId, "reviewer_handle", "Signed In Name"]
+  ) {
+    const bytes = ethers.toUtf8Bytes(value);
+    for (
+      const needle of [value, ethers.keccak256(bytes), ethers.sha256(bytes)]
+    ) {
+      assert(
+        !haystack.includes(needle.toLowerCase()),
+        `nothing about the reviewer is read, sent, logged or answered`,
+      );
+      // The same hash without its 0x prefix.
+      assert(!haystack.includes(needle.toLowerCase().replace(/^0x/, "")));
+    }
+  }
+}
+
+const UNAVAILABLE = {
+  error:
+    "Anonymous reviews are temporarily unavailable. Please try again later.",
+};
+
+// Base makes a block every 200 ms today and made one every 2 seconds before.
+const BLOCK_TIMES_MS = [200, 2_000];
+
+Deno.test("under both caps a review is posted with the wallet's nonce, at 200 ms blocks and at 2-second blocks, in 5 reads", async () => {
+  for (const blockMs of BLOCK_TIMES_MS) {
+    await withWorld(async (world) => {
+      const { fake, caps } = world;
+      fake.blockMs = blockMs;
+      const targetXId = world.addTarget("target_handle");
+      // One short of each cap, most of them many hours back: 20 hours is
+      // 360,000 blocks at 200 ms.
+      fake.seed(targetXId, caps.MAX_REVIEWS_PER_TARGET_PER_DAY - 1, 20 * HOUR);
+      fake.seed(
+        randomDigits(),
+        caps.MAX_REVIEWS_PER_DAY - caps.MAX_REVIEWS_PER_TARGET_PER_DAY,
+        11 * HOUR,
+      );
+      // Older reviews, as the wallet really has: 84 in all, 93 transactions.
+      fake.seed(randomDigits(), 60, 40 * 24 * HOUR);
+      // Other people's reviews in between are not the wallet's to count.
+      fake.seed(targetXId, 40, 5 * HOUR, { author: STRANGER });
+      const head = fake.head;
+
+      const result = await postReview(world);
+      assertEquals(result.status, 200, `${blockMs} ms blocks`);
+      assertEquals(result.body.success, true);
+
+      assertEquals(fake.events, ["counted", "simulated", "posted"]);
+      assertEquals(fake.posted.length, 1);
+      assertEquals(fake.posted[0].nonce, 93);
+      assertEquals(fake.posted[0].args[5], {
+        account: targetXId,
+        service: "x.com",
+      });
+
+      // The whole count: the head block, the nonce twice, one read to find
+      // the end of the wallet's list and one for the reviews. Every contract
+      // read is pinned to the head block the nonce was read at.
+      const reads = fake.countReads() as Array<[string, ...unknown[]]>;
+      assertEquals(reads.map(([kind]) => kind), [
+        "getBlock",
+        "getTransactionCount",
+        "getTransactionCount",
+        "call",
+        "call",
+      ]);
+      assert(reads.length <= caps.MAX_COUNT_READS);
+      for (const [kind, tx] of reads) {
+        if (kind !== "call") continue;
+        assertEquals((tx as CallRequest).to, MULTICALL3);
+        assertEquals((tx as CallRequest).blockTag, head);
+      }
+      assertEquals(reads[1][2], head);
+      // Never more reviews than the wallet's cap, and none of the stranger's.
+      assert(fake.reviewsRead <= caps.MAX_REVIEWS_PER_DAY);
+
+      await assertNothingAboutTheReviewer(world, [result]);
+    });
+  }
+});
+
+Deno.test("the 4th review of one target in 24 hours gets a 429 while another target still works", async () => {
+  for (const blockMs of BLOCK_TIMES_MS) {
+    await withWorld(async (world) => {
+      const { fake, caps } = world;
+      fake.blockMs = blockMs;
+      const targetXId = world.addTarget("target_handle");
+      const otherXId = world.addTarget("other_handle");
+      fake.seed(targetXId, caps.MAX_REVIEWS_PER_TARGET_PER_DAY, 16 * HOUR);
+
+      const refused = await postReview(world);
+      assertEquals(refused.status, 429);
+      assertEquals(refused.body, {
+        error:
+          "This profile has reached its limit of anonymous reviews for today. Please try again tomorrow.",
+      });
+      // Counted, then nothing: not simulated, not sent.
+      assertEquals(fake.events, ["counted"]);
+      assertEquals(fake.posted, []);
+
+      const allowed = await postReview(world, "other_handle");
+      assertEquals(allowed.status, 200);
+      assertEquals(fake.posted.length, 1);
+      assertEquals(fake.reviewsOf(otherXId), 1);
+      assertEquals(
+        fake.reviewsOf(targetXId),
+        caps.MAX_REVIEWS_PER_TARGET_PER_DAY,
+      );
+
+      await assertNothingAboutTheReviewer(world, [refused, allowed]);
+    });
+  }
+});
+
+Deno.test("the 26th review from the wallet in 24 hours gets a 429 for every target", async () => {
+  await withWorld(async (world) => {
+    const { fake, caps } = world;
+    world.addTarget("target_handle");
+    world.addTarget("other_handle");
+    // Every past review is of a different account: no target is at its cap.
+    for (let i = 0; i < caps.MAX_REVIEWS_PER_DAY; i++) {
+      fake.seed(randomDigits(), 1, 10 * MINUTE + i * 50 * MINUTE);
+    }
+
+    for (const handle of ["target_handle", "other_handle"]) {
+      const result = await postReview(world, handle);
+      assertEquals(result.status, 429);
+      assertEquals(result.body, {
+        error:
+          "Anonymous reviews have reached today's limit. Please try again tomorrow.",
+      });
+    }
+    assertEquals(fake.posted, []);
+    assert(!fake.events.includes("simulated"));
+    assert(fake.countReads().length <= 2 * caps.MAX_COUNT_READS);
+  });
+
+  // One fewer and the 25th goes through.
+  await withWorld(async (world) => {
+    const { fake, caps } = world;
+    world.addTarget("target_handle");
+    for (let i = 0; i < caps.MAX_REVIEWS_PER_DAY - 1; i++) {
+      fake.seed(randomDigits(), 1, 10 * MINUTE + i * 50 * MINUTE);
+    }
+    assertEquals((await postReview(world)).status, 200);
+    assertEquals(fake.posted.length, 1);
+  });
+});
+
+Deno.test("a review 23 h 59 min old counts and one just over 24 hours old doesn't, by the head block's clock", async () => {
+  for (const blockMs of BLOCK_TIMES_MS) {
+    // Just over 24 hours: enough of them to break both caps, none counts.
+    await withWorld(async (world) => {
+      const { fake, caps } = world;
+      fake.blockMs = blockMs;
+      const targetXId = world.addTarget("target_handle");
+      fake.seed(randomDigits(), caps.MAX_REVIEWS_PER_DAY, 3 * 24 * HOUR);
+      fake.seed(
+        targetXId,
+        caps.MAX_REVIEWS_PER_TARGET_PER_DAY,
+        24 * HOUR + 2,
+      );
+
+      const result = await postReview(world);
+      assertEquals(result.status, 200, `${blockMs} ms blocks`);
+      assertEquals(fake.posted.length, 1);
+      // The walk back stopped there: only the newest 25 were ever read.
+      assertEquals(fake.reviewsRead, caps.MAX_REVIEWS_PER_DAY);
+    });
+
+    // 23 hours 59 minutes: every one of them counts.
+    await withWorld(async (world) => {
+      const { fake, caps } = world;
+      fake.blockMs = blockMs;
+      const targetXId = world.addTarget("target_handle");
+      fake.seed(
+        targetXId,
+        caps.MAX_REVIEWS_PER_TARGET_PER_DAY,
+        23 * HOUR + 59 * MINUTE,
+      );
+
+      const result = await postReview(world);
+      assertEquals(result.status, 429, `${blockMs} ms blocks`);
+      assertEquals(fake.posted, []);
+    });
+
+    // Two inside the day and one outside: under the cap of three.
+    await withWorld(async (world) => {
+      const { fake } = world;
+      fake.blockMs = blockMs;
+      const targetXId = world.addTarget("target_handle");
+      fake.seed(targetXId, 1, 24 * HOUR + 2);
+      fake.seed(targetXId, 2, 23 * HOUR + 59 * MINUTE);
+
+      assertEquals((await postReview(world)).status, 200);
+    });
+  }
+});
+
+Deno.test("an archived review still counts", async () => {
+  await withWorld(async (world) => {
+    const { fake, caps } = world;
+    const targetXId = world.addTarget("target_handle");
+    fake.seed(targetXId, caps.MAX_REVIEWS_PER_TARGET_PER_DAY - 1, 2 * HOUR);
+    fake.seed(targetXId, 1, HOUR, { archived: true });
+
+    assertEquals((await postReview(world)).status, 429);
+    assertEquals(fake.posted, []);
+  });
+});
+
+Deno.test("a wallet with no earlier reviews can post", async () => {
+  // A wallet that has never sent anything, and one that has sent
+  // transactions but no review.
+  for (const nonce of [0, 7]) {
+    await withWorld(async (world) => {
+      const { fake } = world;
+      fake.nonce = nonce;
+      world.addTarget("target_handle");
+      fake.seed(randomDigits(), 30, HOUR, { author: STRANGER });
+
+      const result = await postReview(world);
+      assertEquals(result.status, 200);
+      assertEquals(fake.posted.length, 1);
+      assertEquals(fake.posted[0].nonce, nonce);
+      // Head, nonce twice, and one read that found the list empty.
+      assertEquals(fake.countReads().length, 4);
+      assertEquals(fake.reviewsRead, 0);
+      assert(fake.pastTheEnd > 0);
+    });
+  }
+});
+
+Deno.test("an index past the end of the wallet's list is the end of the list, not a failure", async () => {
+  await withWorld(async (world) => {
+    const { fake, caps } = world;
+    const targetXId = world.addTarget("target_handle");
+    // 90 reviews over the wallet's life, 93 transactions: the three places
+    // above the last review revert when asked for.
+    fake.seed(randomDigits(), 88, 30 * 24 * HOUR);
+    fake.seed(targetXId, caps.MAX_REVIEWS_PER_TARGET_PER_DAY - 1, HOUR);
+
+    const result = await postReview(world);
+    assertEquals(result.status, 200);
+    assertEquals(fake.pastTheEnd, 4);
+    assertEquals(fake.reviewsRead, caps.MAX_REVIEWS_PER_DAY);
+    assertEquals(fake.countReads().length, 5);
+
+    // And the count it led to was exact: the next one is the 4th.
+    const next = await postReview(world);
+    assertEquals(next.status, 429);
+  });
+});
+
+Deno.test("the count never makes more than MAX_COUNT_READS requests, however long the wallet's history", async () => {
+  // The wallet's nonce is far above its number of reviews, so the end of the
+  // list has to be searched for.
+  for (const [nonce, reviews] of [[150, 40], [1_000, 3], [30_000, 290]]) {
+    await withWorld(async (world) => {
+      const { fake, caps } = world;
+      fake.nonce = nonce;
+      const targetXId = world.addTarget("target_handle");
+      fake.seed(randomDigits(), reviews - 2, 9 * 24 * HOUR);
+      fake.seed(targetXId, 2, HOUR);
+
+      const result = await postReview(world);
+      assertEquals(result.status, 200, `nonce ${nonce}`);
+      const reads = fake.countReads().length;
+      assert(reads > 5, `nonce ${nonce}: ${reads} reads`);
+      assert(reads <= caps.MAX_COUNT_READS, `nonce ${nonce}: ${reads} reads`);
+      assert(fake.reviewsRead <= caps.MAX_REVIEWS_PER_DAY);
+
+      // The count was right: one more of this target is the 4th.
+      assertEquals((await postReview(world)).status, 429);
+    });
+  }
+
+  // Too long a history to search within the limit: refused, not guessed.
+  await withWorld(async (world) => {
+    const { fake, caps } = world;
+    fake.nonce = 5_000_000;
+    world.addTarget("target_handle");
+    fake.seed(randomDigits(), 10, HOUR);
+
+    const result = await postReview(world);
+    assertEquals(result.status, 503);
+    assertEquals(result.body, UNAVAILABLE);
+    assertEquals(fake.posted, []);
+    assert(fake.countReads().length <= caps.MAX_COUNT_READS);
+  });
+});
+
+Deno.test("an RPC error, a rate-limit answer or a malformed answer at any read gives a 503 and sends nothing", async () => {
+  // What ethers throws for an HTTP 429, and for a JSON-RPC error answered to
+  // an eth_call: the second is reported as a revert with no data.
+  const http429 = () =>
+    Object.assign(new Error("server response 429"), { code: "SERVER_ERROR" });
+  const rpcRateLimit = () =>
+    Object.assign(new Error("missing revert data"), {
+      code: "CALL_EXCEPTION",
+      data: null,
+      info: { error: { code: -32016, message: "over rate limit" } },
+    });
+
+  const breakages: Record<string, (fake: FakeChain) => void> = {
+    "the latest block cannot be read": (fake) => {
+      fake.headUnreadable = true;
+    },
+    "the nonce cannot be read": (fake) => {
+      fake.nonceUnreadable = true;
+    },
+    "the wallet has more reviews than transactions": (fake) => {
+      fake.nonce = 2;
+    },
+    "a review comes back with another author": (fake) => {
+      fake.tamper = (review) => review[2] = STRANGER;
+    },
+    "a review comes back with another id": (fake) => {
+      fake.tamper = (review) => review[4] = 1n;
+    },
+    "a review comes back with no creation time": (fake) => {
+      fake.tamper = (review) => review[5] = 0;
+    },
+    "a review comes back dated after the head block": (fake) => {
+      fake.tamper = (review) => review[5] = fake.timeOf(fake.head) + 60;
+    },
+  };
+  // The two contract reads: finding the end of the list, then the reviews.
+  for (const read of [1, 2]) {
+    const at = (answer: (honest: string) => unknown) => (fake: FakeChain) => {
+      fake.breakCall = (n, honest) => n === read ? answer(honest) : undefined;
+    };
+    Object.assign(breakages, {
+      [`read ${read} times out`]: at(() => new Error("rpc timeout")),
+      [`read ${read} gets an HTTP 429`]: at(http429),
+      [`read ${read} gets a JSON-RPC rate-limit error`]: at(rpcRateLimit),
+      // A revert that arrives as an error is a failure too: only a revert
+      // reported inside a successful answer is the end of the list.
+      [`read ${read} is reverted as a whole`]: at(reverted),
+      [`read ${read} answers nothing`]: at(() => "0x"),
+      [`read ${read} answers something that is not data`]: at(() => ({
+        error: "limit",
+      })),
+      [`read ${read} answers half an answer`]: at((honest) =>
+        honest.slice(0, 2 + (honest.length - 2) / 2)
+      ),
+      [`read ${read} answers zeros`]: at(() => "0x" + "00".repeat(64)),
+    });
+  }
+  Object.assign(breakages, {
+    "the reviews are answered from another block": (fake: FakeChain) => {
+      fake.breakCall = (n, _honest, tx) =>
+        n === 2
+          ? answerAggregate3(
+            tx,
+            { number: tx.blockTag - 1, timestamp: fake.timeOf(tx.blockTag) },
+            () => null,
+          )
+          : undefined;
+    },
+    "the list is answered with a gap in it": (fake: FakeChain) => {
+      // Every other place reverts, as if those reads had failed.
+      let asked = 0;
+      fake.breakCall = (n, _honest, tx) =>
+        n === 1
+          ? answerAggregate3(
+            tx,
+            { number: tx.blockTag, timestamp: fake.timeOf(tx.blockTag) },
+            () => asked++ % 2 ? null : "0x" + "00".repeat(31) + "07",
+          )
+          : undefined;
+    },
+  });
+
+  for (const [label, breakIt] of Object.entries(breakages)) {
+    await withWorld(async (world) => {
+      const targetXId = world.addTarget("target_handle");
+      world.fake.nonce = 5;
+      world.fake.seed(targetXId, 1, 2 * HOUR);
+      world.fake.seed(randomDigits(), 2, HOUR);
+      breakIt(world.fake);
+
+      const result = await postReview(world);
+      assertEquals(result.status, 503, label);
+      assertEquals(result.body, UNAVAILABLE, label);
+      assertEquals(world.fake.posted, [], label);
+      assert(!world.fake.events.includes("simulated"), label);
+      assert(
+        world.fake.countReads().length <= world.caps.MAX_COUNT_READS,
+        label,
+      );
+      await assertNothingAboutTheReviewer(world, [result]);
+    });
+  }
+
+  // A contract with no provider to count from is refused the same way.
+  await withWorld(async (world) => {
+    const targetXId = world.addTarget("target_handle");
+    const contract = world.fake.contract();
+    world.chain.reviewChain.connect = () =>
+      ({ ...contract, runner: null }) as unknown as ReturnType<
+        typeof world.chain.reviewChain.connect
+      >;
+    const error = await assertRejects(
+      () => world.chain.submitReview(reviewData(targetXId)),
+      world.caps.ReviewCapError,
+    );
+    assertEquals(error.status, 503);
+    assertEquals(world.fake.posted, []);
+  });
+});
+
+Deno.test("a wallet transaction that is still pending gives a 503 and sends nothing", async () => {
+  await withWorld(async (world) => {
+    world.addTarget("target_handle");
+    world.fake.pending = 1;
+
+    const result = await postReview(world);
+    assertEquals(result.status, 503);
+    assertStringIncludes(result.body.error, "try again in a moment");
+    assertEquals(world.fake.posted, []);
+    assert(!world.fake.events.includes("simulated"));
+  });
+});
+
+Deno.test("two simultaneous submissions for the last slot produce one post", async () => {
+  await withWorld(async (world) => {
+    const { fake, caps } = world;
+    const targetXId = world.addTarget("target_handle");
+    fake.seed(targetXId, caps.MAX_REVIEWS_PER_TARGET_PER_DAY - 1, 10 * HOUR);
+
+    // Two different people, at the same moment.
+    const results = await Promise.all([
+      postReview(world, "target_handle", world.reviewerXId),
+      postReview(world, "target_handle", world.addReviewer()),
+    ]);
+
+    // Both counted before either sent: this really was a race.
+    assertEquals(fake.events.slice(0, 2), ["counted", "counted"]);
+    assertEquals(fake.events.filter((e) => e === "posted").length, 1);
+    assertEquals(fake.events.filter((e) => e === "refused").length, 1);
+
+    assertEquals(results.map((r) => r.status).sort(), [200, 503]);
+    const loser = results.find((r) => r.status === 503);
+    assertEquals(loser?.body, {
+      error:
+        "Another review is being posted right now. Please try again in a moment.",
+    });
+    assertEquals(
+      fake.reviewsOf(targetXId),
+      caps.MAX_REVIEWS_PER_TARGET_PER_DAY,
+    );
+
+    // The loser tries again: the count now includes the winner's review.
+    const retry = await postReview(world);
+    assertEquals(retry.status, 429);
+    assertEquals(
+      fake.reviewsOf(targetXId),
+      caps.MAX_REVIEWS_PER_TARGET_PER_DAY,
+    );
+    await assertNothingAboutTheReviewer(world, [results, retry]);
+  });
+});
+
+Deno.test("two server instances that share no memory cannot both take the last slot", async () => {
+  await withWorld(async (world) => {
+    const { fake, caps } = world;
+    const targetXId = randomDigits();
+    fake.seed(targetXId, caps.MAX_REVIEWS_PER_TARGET_PER_DAY - 1, 10 * HOUR);
+    // One short of the wallet's cap too, so both caps are on the line.
+    fake.seed(
+      randomDigits(),
+      caps.MAX_REVIEWS_PER_DAY - caps.MAX_REVIEWS_PER_TARGET_PER_DAY,
+      5 * HOUR,
+    );
+
+    // Two separately loaded copies of the module that posts: each has its
+    // own state and its own connection. All they share is the public chain.
+    const instances: Blockchain[] = [];
+    for (const name of ["a", "b"]) {
+      const specifier = `../utils/blockchain.ts?instance=${name}`;
+      const instance: Blockchain = await import(specifier);
+      instance.reviewChain.connect = () =>
+        fake.contract() as unknown as ReturnType<
+          typeof instance.reviewChain.connect
+        >;
+      instances.push(instance);
+    }
+    assert(instances[0] !== instances[1]);
+    assert(instances[0].reviewChain !== instances[1].reviewChain);
+    assert(instances[0].reviewChain !== world.chain.reviewChain);
+
+    const outcomes = await Promise.allSettled(
+      instances.map((instance) => instance.submitReview(reviewData(targetXId))),
+    );
+
+    assertEquals(fake.events.slice(0, 2), ["counted", "counted"]);
+    assertEquals(outcomes.map((o) => o.status).sort(), [
+      "fulfilled",
+      "rejected",
+    ]);
+    const lost = outcomes.find((o) => o.status === "rejected") as
+      | PromiseRejectedResult
+      | undefined;
+    assert(lost?.reason instanceof caps.ReviewCapError);
+    assertEquals(lost.reason.reason, "busy");
+    assertEquals(lost.reason.status, 503);
+    assertEquals(fake.posted.length, 1);
+    assertEquals(
+      fake.reviewsOf(targetXId),
+      caps.MAX_REVIEWS_PER_TARGET_PER_DAY,
+    );
+
+    // Whichever instance tries next recounts from the chain and is refused.
+    for (const instance of instances) {
+      const error = await assertRejects(
+        () => instance.submitReview(reviewData(targetXId)),
+        caps.ReviewCapError,
+      );
+      assertEquals(error.status, 429);
+    }
+    assertEquals(fake.posted.length, 1);
+    assertEquals(fake.reviews.length, caps.MAX_REVIEWS_PER_DAY);
+  });
+});
+
+Deno.test("a transaction replaced while waiting for confirmation is reported as not posted", async () => {
+  await withWorld(async (world) => {
+    const targetXId = randomDigits();
+    const contract = world.fake.contract();
+    const addReview = Object.assign(
+      (..._args: unknown[]) =>
+        Promise.resolve({
+          hash: "0xfake",
+          wait: () =>
+            Promise.reject(
+              Object.assign(new Error("transaction was replaced"), {
+                code: "TRANSACTION_REPLACED",
+              }),
+            ),
+        }),
+      { staticCall: contract.addReview.staticCall },
+    );
+    world.chain.reviewChain.connect = () =>
+      ({ ...contract, addReview }) as unknown as ReturnType<
+        typeof world.chain.reviewChain.connect
+      >;
+
+    const error = await assertRejects(
+      () => world.chain.submitReview(reviewData(targetXId)),
+      world.caps.ReviewCapError,
+    );
+    assertEquals(error.reason, "busy");
+  });
+});
+
+Deno.test("the caps are named constants in one place and the existing per-reviewer limit is untouched", async () => {
+  await withWorld(async (world) => {
+    assertEquals(world.caps.MAX_REVIEWS_PER_TARGET_PER_DAY, 3);
+    assertEquals(world.caps.MAX_REVIEWS_PER_DAY, 25);
+    assertEquals(world.caps.CAP_WINDOW_SECONDS, 86_400);
+    assertEquals(world.caps.MAX_COUNT_READS, 9);
+
+    // The same person's fourth submission in five minutes is still refused
+    // by the in-memory limit, before anything is asked of the chain.
+    world.addTarget("target_handle");
+    const sameReviewer = randomDigits();
+    const statuses: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      // Not in the fake Ethos directory: stopped at the reputation check.
+      statuses.push(
+        (await postReview(world, "target_handle", sameReviewer)).status,
+      );
+    }
+    assertEquals(statuses, [403, 403, 403, 429]);
+    assertEquals(world.fake.requests, []);
+  });
+});

@@ -63,6 +63,19 @@ The application implements these privacy features:
 - **CSRF Tokens**: In-memory only, auto-expire
 - **Nonces**: In-memory only, prevent replay attacks
 
+#### ✅ **Daily Caps From Public Chain Data Only**
+- **Per target**: at most 3 anonymous reviews of one X account in 24 hours
+- **Whole app**: at most 25 reviews from the app wallet in 24 hours
+- Both are counted, just before posting, from the review contract's own
+  public list of the app wallet's reviews and the time each was created
+  (`utils/review_caps.ts`): the newest 25 at most, measured in seconds against
+  the latest block's time. Archived reviews count. The only inputs are the
+  wallet, the contract and the review target, all public onchain. Nothing about the reviewer is read, stored, logged or derived for
+  this, hashed or keyed values included, and nothing is kept between requests.
+- At a cap the answer is a 429 that says only that a limit was reached. If
+  the count cannot be read in full, nothing is posted (503).
+- Known cost: one person can use up a target's three reviews for the day.
+
 #### ✅ **Cryptographic Session Security**
 - Sessions signed with HMAC-SHA256
 - Cannot be tampered with or forged
