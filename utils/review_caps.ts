@@ -582,7 +582,8 @@ export const REVIEW_NOT_POSTED_MESSAGE =
 
 /**
  * The review failed where it cannot have been posted: before anything was
- * sent, or in a transaction that was confirmed as reverted. Like
+ * sent, in a send the node refused because the wallet cannot pay for gas, or
+ * in a transaction that was confirmed as reverted. Like
  * ReviewMaybeSentError it carries a stage and a known code and nothing of
  * the error it came from.
  */

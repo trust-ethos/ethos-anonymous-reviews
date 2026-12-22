@@ -491,7 +491,8 @@ export const handler: Handlers = {
         );
       }
 
-      // Failed before anything was sent, or confirmed as reverted.
+      // Failed before anything was sent, refused by the node for lack of
+      // gas money, or confirmed as reverted.
       console.error("❌ Review not posted:", failure);
       return new Response(JSON.stringify({ error: REVIEW_NOT_POSTED_MESSAGE }), {
         status: 500,
