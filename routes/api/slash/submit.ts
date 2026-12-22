@@ -1,5 +1,5 @@
 import { Handlers } from "$fresh/server.ts";
-import { verifySecureSession, validateCSRFToken, validateAndConsumeNonce, checkRateLimit, validateOrigin, validateReviewContent, isJsonObject, nonTextField } from "../../../utils/security.ts";
+import { verifySecureSession, validateCSRFToken, validateAndConsumeNonce, checkRateLimit, validateOrigin, validateReviewContent, isXHandle, isJsonObject, nonTextField } from "../../../utils/security.ts";
 import { sendSlashNotification } from "../../../utils/discord.ts";
 import { getReviewerReputation } from "../../../utils/reputation.ts";
 
@@ -44,6 +44,15 @@ export const handler: Handlers = {
         nonTextField(body, ["profileUsername", "title", "description", "csrfToken", "requestNonce"]);
       if (wrongType) {
         return new Response(JSON.stringify({ error: "Invalid request body: text fields must be strings" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      // The target goes into the Discord message: only an X handle may. The
+      // profile search only ever supplies handles.
+      if (body.profileUsername && !isXHandle(body.profileUsername)) {
+        return new Response(JSON.stringify({ error: "Invalid profile username" }), {
           status: 400,
           headers: { "Content-Type": "application/json" },
         });

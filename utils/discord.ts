@@ -1,10 +1,17 @@
 // Discord webhook notifications for anonymous reviews
 // Sends notifications without revealing user identity
 
+import { isXHandle } from "./security.ts";
+
 interface DiscordWebhookPayload {
   content?: string;
   embeds?: DiscordEmbed[];
+  allowed_mentions: { parse: string[] };
 }
+
+// Sent with every webhook message: Discord then pings nobody, whatever the
+// text says (@everyone, @here, a role or a user).
+const NO_MENTIONS = { parse: [] as string[] };
 
 interface DiscordEmbed {
   title?: string;
@@ -121,8 +128,9 @@ export async function sendSimpleDiscordNotification(reviewUrl: string): Promise<
     return;
   }
 
-  const payload = {
-    content: reviewUrl
+  const payload: DiscordWebhookPayload = {
+    content: reviewUrl,
+    allowed_mentions: NO_MENTIONS,
   };
 
   try {
@@ -159,6 +167,12 @@ export async function sendReviewNotification(data: ReviewNotificationData): Prom
     return false;
   }
 
+  // The target goes into the message text and a link: only an X handle may.
+  if (!isXHandle(data.targetUsername)) {
+    console.log("⚠️ Discord notification skipped: target is not an X handle");
+    return false;
+  }
+
   try {
     const embed = createReviewEmbed(data);
     const profileUrl = `https://app.ethos.network/profile/x/${data.targetUsername}`;
@@ -167,7 +181,8 @@ export async function sendReviewNotification(data: ReviewNotificationData): Prom
     // Discord unfurling works better when the URL is separated and not formatted as markdown
     const payload: DiscordWebhookPayload = {
       content: `📋 **New Anonymous Review for @${data.targetUsername}**\n\n${profileUrl}`,
-      embeds: [embed]
+      embeds: [embed],
+      allowed_mentions: NO_MENTIONS,
     };
 
     console.log("📢 Sending Discord notification for new review:", {
@@ -276,6 +291,12 @@ export async function sendSlashNotification(data: SlashNotificationData): Promis
     return false;
   }
 
+  // The target goes into the message text and a link: only an X handle may.
+  if (!isXHandle(data.targetUsername)) {
+    console.log("⚠️ Discord notification skipped: target is not an X handle");
+    return false;
+  }
+
   try {
     const embed = createSlashEmbed(data);
     const profileUrl = `https://app.ethos.network/profile/x/${data.targetUsername}`;
@@ -283,7 +304,8 @@ export async function sendSlashNotification(data: SlashNotificationData): Promis
     // Put the URL on its own line for better Discord unfurling
     const payload: DiscordWebhookPayload = {
       content: `🔥 **New Slash Request for @${data.targetUsername}**\n\n${profileUrl}`,
-      embeds: [embed]
+      embeds: [embed],
+      allowed_mentions: NO_MENTIONS,
     };
 
     console.log("📢 Sending Discord notification for slash request:", {

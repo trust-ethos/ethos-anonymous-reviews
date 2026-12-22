@@ -7,6 +7,7 @@ import {
   validateOrigin, 
   validateAndConsumeNonce,
   validateReviewContent,
+  isXHandle,
   isJsonObject,
   nonTextField,
   type SecureSession 
@@ -18,6 +19,7 @@ import {
   linkedXAccountIds,
   type ReviewParty,
   SELF_REVIEW_ERROR,
+  toEthosId,
   toProfileId,
 } from "../../../utils/reputation.ts";
 
@@ -92,6 +94,7 @@ async function resolveReviewTarget(username: string): Promise<ReviewParty | null
     }
 
     const userProfile = ethosData[0];
+    const userId = toEthosId(userProfile.id);
     const profileId = toProfileId(userProfile.profileId);
     const xAccountIds = linkedXAccountIds(userProfile.userkeys);
     
@@ -110,7 +113,7 @@ async function resolveReviewTarget(username: string): Promise<ReviewParty | null
       const accountId = xServiceKey.replace('service:x.com:', '');
       console.log("✅ Found X account ID in userkeys:", accountId);
       console.log("🎯 Will create attestation for: x.com/" + accountId + " (using actual X.com user ID from userkeys)");
-      return { xAccountId: accountId, profileId, xAccountIds };
+      return { xAccountId: accountId, userId, profileId, xAccountIds };
     }
     
     // Second try: Use Ethos Twitter user API to get actual X.com ID
@@ -132,7 +135,7 @@ async function resolveReviewTarget(username: string): Promise<ReviewParty | null
           const xAccountId = String(twitterUserData.data.id);
           console.log("✅ Found X account ID via Twitter user API:", xAccountId);
           console.log("🎯 Will create attestation for: x.com/" + xAccountId + " (using actual X.com user ID from Twitter API)");
-          return { xAccountId, profileId, xAccountIds };
+          return { xAccountId, userId, profileId, xAccountIds };
         } else {
           console.log("❌ Twitter user API returned invalid data:", twitterUserData);
         }
@@ -232,6 +235,15 @@ export const handler: Handlers = {
         });
       }
 
+      // The target must look like an X handle before it is logged, looked up
+      // or put in a URL. The profile search only ever supplies handles.
+      if (body.profileUsername && !isXHandle(body.profileUsername)) {
+        return new Response(JSON.stringify({ error: "Invalid profile username" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
       console.log("📝 Review data received:", {
         profileUsername: body.profileUsername,
         sentiment: body.sentiment,
@@ -315,12 +327,14 @@ export const handler: Handlers = {
         attestationTarget: `x.com/${xAccountId}`
       });
 
-      // Refuse a review of the reviewer's own X account or own Ethos profile.
-      // Both sides come from the server's own lookups, never from the request
-      // body. Deliberately not logged: next to the target logged above, a line
-      // here would say who the reviewer is.
+      // Refuse a review of the reviewer's own X account, of any X account on
+      // the reviewer's Ethos record, or of the reviewer's own Ethos user or
+      // profile. Both sides come from the server's own lookups, never from
+      // the request body. Deliberately not logged: next to the target logged
+      // above, a line here would say who the reviewer is.
       const reviewer: ReviewParty = {
         xAccountId: session.user.id,
+        userId: reputation.userId,
         profileId: reputation.profileId,
         xAccountIds: reputation.xAccountIds,
       };
