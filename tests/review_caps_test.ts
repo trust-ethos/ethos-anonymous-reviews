@@ -174,7 +174,17 @@ class FakeChain {
           [review.account, "x.com"],
         ]
         // A mapping answers zeros for an id it does not have.
-        : [false, 0, this.ethers.ZeroAddress, this.ethers.ZeroAddress, 0, 0, "", "", ["", ""]];
+        : [
+          false,
+          0,
+          this.ethers.ZeroAddress,
+          this.ethers.ZeroAddress,
+          0,
+          0,
+          "",
+          "",
+          ["", ""],
+        ];
       this.tamper?.(row);
       return getters.encodeFunctionResult(call.name, row);
     }
@@ -208,7 +218,10 @@ class FakeChain {
         const read = ++this.calls;
         // Answered from the chain as it was at the block that was asked for,
         // whatever has been posted since.
-        const block = { number: tx.blockTag, timestamp: this.timeOf(tx.blockTag) };
+        const block = {
+          number: tx.blockTag,
+          timestamp: this.timeOf(tx.blockTag),
+        };
         await networkDelay();
         if (tx.blockTag > this.head) throw new Error("unknown block");
         const honest = await answerAggregate3(

@@ -246,9 +246,7 @@ async function newestReviews(
   let high = nonce;
   let length: number | undefined;
   for (let read = 0; read < MAX_END_SEARCH_READS; read++) {
-    const step = read === 0
-      ? 1
-      : Math.ceil((high - low + 1) / PLACES_PER_READ);
+    const step = read === 0 ? 1 : Math.ceil((high - low + 1) / PLACES_PER_READ);
     const places: number[] = [];
     for (
       let place = high;
