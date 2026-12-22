@@ -75,11 +75,38 @@ function leakyError(code = "UNKNOWN_ERROR", extra: object = {}): Error {
   });
 }
 
+/**
+ * What ethers 6.13.2 rejects a send with when the node answers
+ * eth_sendRawTransaction with "insufficient funds": INSUFFICIENT_FUNDS, with
+ * the raw transaction in the message and in `transaction`. The same
+ * made-up transaction is put everywhere else leakyError puts it too.
+ */
+function insufficientFunds(extra: object = {}): Error {
+  const nodeError = {
+    code: -32000,
+    message:
+      `insufficient funds for gas * price + value: ${NODE_WORDS} ${FAKE_SIGNED_TX}`,
+  };
+  const error = leakyError("INSUFFICIENT_FUNDS", {
+    shortMessage: "insufficient funds for intrinsic transaction cost",
+    error: nodeError,
+    transaction: FAKE_SIGNED_TX,
+    ...extra,
+  });
+  error.message =
+    `insufficient funds for intrinsic transaction cost (transaction="${FAKE_SIGNED_TX}", info=${
+      JSON.stringify({ error: nodeError })
+    }, code=INSUFFICIENT_FUNDS, version=6.13.2)`;
+  return error;
+}
+
 interface World {
   chain: Blockchain;
   caps: Caps;
   /** Every line any console method wrote, with objects printed in full. */
   logs: string[];
+  /** The lines among them that console.error wrote. */
+  errors: string[];
   /** What the code asked the fake contract to do, in order. */
   calls: string[];
   /** Set to make a step of the fake contract fail. */
@@ -88,6 +115,8 @@ interface World {
     simulate?: () => Error;
     send?: () => Error;
     wait?: () => Error;
+    /** Reading the confirmed receipt's logs fails. */
+    receiptLogs?: () => Error;
   };
   env: Record<string, string>;
   reviewerXId: string;
@@ -136,6 +165,7 @@ async function withWorld<T>(fn: (world: World) => Promise<T>): Promise<T> {
     chain,
     caps,
     logs: [],
+    errors: [],
     calls: [],
     fail: {},
     env,
@@ -157,6 +187,7 @@ async function withWorld<T>(fn: (world: World) => Promise<T>): Promise<T> {
         })
       ).join(" ");
       world.logs.push(line);
+      if (name === "error") world.errors.push(line);
       world.onLog?.(line);
     };
   }
@@ -181,7 +212,10 @@ async function withWorld<T>(fn: (world: World) => Promise<T>): Promise<T> {
             : Promise.resolve({
               confirmations: 3,
               hash: "0xfakehash",
-              logs: [],
+              get logs() {
+                if (world.fail.receiptLogs) throw world.fail.receiptLogs();
+                return [];
+              },
             });
         },
       });
@@ -403,6 +437,7 @@ Deno.test("an unrecognised send failure is answered 'may have been sent', never 
     "an ethers error with no code of its own": () => leakyError(),
     "a server error": () => leakyError("SERVER_ERROR"),
     "a timeout": () => leakyError("TIMEOUT"),
+    "a network error": () => leakyError("NETWORK_ERROR"),
     "a plain error": () => new Error(`socket hang up ${FAKE_SIGNED_TX}`),
     "an error with a made-up code": () =>
       leakyError(`MADE_UP ${FAKE_SIGNED_TX}`),
@@ -417,7 +452,10 @@ Deno.test("an unrecognised send failure is answered 'may have been sent', never 
         assert(!wrong.test(result.text), `${what}: says ${wrong}`);
       }
       assertNothingLeaked(world, [result], what);
-      assert(/stage: "send"/.test(failureLine(world, "may have been sent")));
+      const line = failureLine(world, "may have been sent");
+      assert(/stage: "send"/.test(line));
+      // A send that failed is an error line, and the only one.
+      assertEquals(world.errors, [line], what);
     });
   }
   // A code that is not on the known list is never logged as it came.
@@ -436,6 +474,8 @@ Deno.test("a failure while waiting for confirmation is answered 'may have been s
     "a call exception with no receipt": () => leakyError("CALL_EXCEPTION"),
     "a receipt that did not fail": () =>
       leakyError("CALL_EXCEPTION", { receipt: { status: 1 } }),
+    // Out of funds is only proof of nothing sent when the send says it.
+    "the wait says the wallet is out of funds": () => insufficientFunds(),
   };
   for (const [what, error] of Object.entries(failures)) {
     await withWorld(async (world) => {
@@ -445,10 +485,92 @@ Deno.test("a failure while waiting for confirmation is answered 'may have been s
       assertEquals(result.body, MAYBE_SENT, what);
       assertEquals(world.calls, ["simulate", "send", "wait"], what);
       assertNothingLeaked(world, [result], what);
-      assert(/stage: "confirm"/.test(failureLine(world, "may have been sent")));
+      const line = failureLine(world, "may have been sent");
+      assert(/stage: "confirm"/.test(line), what);
+      assertEquals(world.errors, [line], what);
       assert(!world.logs.some((line) => /not posted/i.test(line)), what);
     });
   }
+});
+
+Deno.test("a send the node refuses because the wallet has no funds for gas is answered 'not posted'", async () => {
+  await withWorld(async (world) => {
+    world.fail.send = () => insufficientFunds();
+    const result = await post(world, "reviews");
+    assertEquals(result.status, 500);
+    assertEquals(result.body, NOT_POSTED);
+    assert(!("maybeSent" in result.body));
+    // Sent once, never again, and never waited for.
+    assertEquals(world.calls, ["simulate", "send"]);
+    assertNothingLeaked(world, [result], "send refused for funds");
+    const line = failureLine(world, "Review not posted");
+    assert(/stage: "send"/.test(line) && /code: "INSUFFICIENT_FUNDS"/.test(line));
+    assertEquals(world.errors, [line]);
+    assert(!world.logs.some((line) => /may have been sent/i.test(line)));
+
+    // Called directly, what submitReview throws carries nothing of the error.
+    world.logs.length = 0;
+    const thrown = await assertRejects(
+      () => world.chain.submitReview(reviewData()),
+      world.caps.ReviewNotPostedError,
+    );
+    assertEquals([thrown.stage, thrown.code], ["send", "INSUFFICIENT_FUNDS"]);
+    const shown = [
+      thrown.message,
+      String(thrown.stack),
+      Deno.inspect(thrown, { depth: 12, showHidden: true }),
+      JSON.stringify(thrown, Object.getOwnPropertyNames(thrown)),
+    ].join("\n");
+    assert(!/5ea1ed|insufficient funds|rpc\.invalid/i.test(shown));
+    assert(!shown.includes(NODE_WORDS) && !shown.includes(FAKE_STACK_FRAME));
+    assertEquals((thrown as { cause?: unknown }).cause, undefined);
+    assertNothingLeaked(world, [], "send refused for funds, called directly");
+  });
+});
+
+Deno.test("'already known' is answered 'may have been sent' and is not logged as an error", async () => {
+  const held: Record<string, () => Error> = {
+    "the node already holds the transaction": () =>
+      leakyError("UNKNOWN_ERROR", {
+        error: { code: -32000, message: "already known" },
+      }),
+    // 'already known' is checked before the wallet's funds are.
+    "the node holds it, in an error coded as out of funds": () =>
+      insufficientFunds({
+        error: { code: -32000, message: "already known" },
+      }),
+  };
+  for (const [what, error] of Object.entries(held)) {
+    await withWorld(async (world) => {
+      world.fail.send = error;
+      const result = await post(world, "reviews");
+      assertEquals(result.status, 409, what);
+      assertEquals(result.body, MAYBE_SENT, what);
+      assertEquals(world.calls, ["simulate", "send"], what);
+      assertNothingLeaked(world, [result], what);
+      const line = failureLine(world, "may have been sent");
+      assert(
+        /stage: "send"/.test(line) && /code: "ALREADY_KNOWN"/.test(line),
+        what,
+      );
+      assertEquals(world.errors, [], what);
+      assert(!world.logs.some((line) => /not posted/i.test(line)), what);
+    });
+  }
+});
+
+Deno.test("a confirmed review whose receipt cannot be read is still answered as posted, with a clean log", async () => {
+  await withWorld(async (world) => {
+    world.fail.receiptLogs = () => leakyError();
+    const result = await post(world, "reviews");
+    assertEquals(result.status, 200);
+    assertEquals(result.body.success, true);
+    assertEquals(world.calls, ["simulate", "send", "wait"]);
+    assertNothingLeaked(world, [result], "unreadable receipt");
+    const line = failureLine(world, "Failed to parse review ID");
+    assert(line.endsWith("UNKNOWN_ERROR"), line);
+    assertEquals(world.errors, [line]);
+  });
 });
 
 Deno.test("a confirmed onchain revert is answered 'not posted', not 'may have been sent'", async () => {

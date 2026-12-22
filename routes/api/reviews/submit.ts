@@ -453,9 +453,12 @@ export const handler: Handlers = {
       // held it, or the send or the wait for confirmation failed without
       // proving anything. Never answered as not posted; `maybeSent` tells the
       // form not to say it failed. Only the stage and a known code are
-      // logged: nothing of the error, the reviewer or the target.
+      // logged: nothing of the error, the reviewer or the target. A send or
+      // a wait that failed is an error line; a node that already held the
+      // transaction is not.
       if (error instanceof ReviewMaybeSentError) {
-        console.log("⏳ Review may have been sent:", {
+        const log = error.code === "ALREADY_KNOWN" ? console.log : console.error;
+        log("⏳ Review may have been sent:", {
           stage: error.stage,
           code: error.code,
         });
@@ -488,7 +491,8 @@ export const handler: Handlers = {
         );
       }
 
-      // Failed before anything was sent, or confirmed as reverted.
+      // Failed before anything was sent, refused by the node for lack of
+      // gas money, or confirmed as reverted.
       console.error("❌ Review not posted:", failure);
       return new Response(JSON.stringify({ error: REVIEW_NOT_POSTED_MESSAGE }), {
         status: 500,

@@ -341,7 +341,7 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
         })));
       }
     } catch (error) {
-      console.error("❌ Failed to parse review ID from events:", error);
+      console.error("❌ Failed to parse review ID from events:", safeErrorCode(error));
     }
     
     return {
@@ -369,6 +369,12 @@ export async function submitReview(reviewData: ReviewData): Promise<ReviewSubmis
     if (stage === "count" || stage === "simulate") {
       throw new ReviewNotPostedError(stage, code);
     }
+    // The node refused the send because the wallet cannot pay for the gas:
+    // it never took the transaction, so the review was not posted. Only at
+    // the send: after it, the same code proves nothing about what was sent.
+    if (stage === "send" && refusedForFunds(error)) {
+      throw new ReviewNotPostedError(stage, "INSUFFICIENT_FUNDS");
+    }
     // The transaction was confirmed in a block and it reverted: not posted.
     if (stage === "confirm" && confirmedRevert(error)) {
       throw new ReviewNotPostedError(stage, "REVERTED");
@@ -390,6 +396,15 @@ function confirmedRevert(error: unknown): boolean {
     receipt?: { status?: unknown } | null;
   };
   return code === "CALL_EXCEPTION" && receipt?.status === 0;
+}
+
+/**
+ * True for what ethers 6.13.2 rejects a send with when the node answers
+ * eth_sendRawTransaction with "insufficient funds": INSUFFICIENT_FUNDS. The
+ * node turned the transaction away, so it is in no pool and no block.
+ */
+function refusedForFunds(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "INSUFFICIENT_FUNDS";
 }
 
 export function isValidEthereumAddress(address: string): boolean {
