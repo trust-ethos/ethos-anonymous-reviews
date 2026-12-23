@@ -1,9 +1,14 @@
 import { type PageProps } from "$fresh/server.ts";
 import { ethosDark } from "../static/ds/tokens/ethos.tokens.ts";
+import { MIN_SCORE_PHRASE } from "../utils/score_levels.ts";
 
 // The browser chrome matches the page background; a meta tag cannot read a CSS variable, so this is
 // the same token (--ethos-bg-base, dark) from the design system's constants.
 const THEME_COLOR = ethosDark.bg.base;
+
+// What search engines and link previews say about the page, including who can post.
+const DESCRIPTION =
+  `Submit anonymous reviews for Ethos profiles. Anyone with an ${MIN_SCORE_PHRASE} can give feedback without revealing their identity.`;
 
 export default function App({ Component, url }: PageProps) {
   return (
@@ -14,13 +19,13 @@ export default function App({ Component, url }: PageProps) {
         <title>Ethos Anonymous Reviews</title>
         
         {/* Basic Meta Tags */}
-        <meta name="description" content="Submit anonymous reviews for Ethos profiles. Reputable users can provide feedback without revealing their identity." />
+        <meta name="description" content={DESCRIPTION} />
         <meta name="keywords" content="Ethos, anonymous reviews, blockchain, reputation, Base, crypto" />
         <meta name="author" content="Ethos Network" />
         
         {/* OpenGraph Meta Tags */}
         <meta property="og:title" content="Ethos Anonymous Reviews" />
-        <meta property="og:description" content="Submit anonymous reviews for Ethos profiles. Reputable users can provide feedback without revealing their identity." />
+        <meta property="og:description" content={DESCRIPTION} />
         <meta property="og:type" content="website" />
         <meta property="og:url" content={url.href} />
         <meta property="og:image" content="/anonymous-figure.png" />
@@ -33,7 +38,7 @@ export default function App({ Component, url }: PageProps) {
         {/* Twitter Card Meta Tags */}
         <meta name="twitter:card" content="summary_large_image" />
         <meta name="twitter:title" content="Ethos Anonymous Reviews" />
-        <meta name="twitter:description" content="Submit anonymous reviews for Ethos profiles. Reputable users can provide feedback without revealing their identity." />
+        <meta name="twitter:description" content={DESCRIPTION} />
         <meta name="twitter:image" content="/anonymous-figure.png" />
         <meta name="twitter:image:alt" content="Anonymous figure representing anonymous reviews" />
         
