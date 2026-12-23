@@ -38,7 +38,10 @@ for (const [score, label] of EDGES) {
   Deno.test(`score ${score} is ${label}`, () => {
     assertEquals(scoreLabel(score), label);
     assertEquals(scoreLevelName(score), label.toLowerCase());
-    assertEquals(scoreColor(score), `var(--ethos-level-${label.toLowerCase()})`);
+    assertEquals(
+      scoreColor(score),
+      `var(--ethos-level-${label.toLowerCase()})`,
+    );
   });
 }
 
@@ -67,7 +70,11 @@ Deno.test("every level has a colour token in the design system", async () => {
     new URL("../static/ds/tokens/ethos.css", import.meta.url),
   );
   for (const level of SCORE_LEVELS) {
-    assertEquals(css.includes(`--ethos-level-${level.name}:`), true, level.name);
+    assertEquals(
+      css.includes(`--ethos-level-${level.name}:`),
+      true,
+      level.name,
+    );
   }
 });
 
