@@ -133,6 +133,9 @@ export async function sendSimpleDiscordNotification(reviewUrl: string): Promise<
     allowed_mentions: NO_MENTIONS,
   };
 
+  // What went wrong, as a status or a code only: a fetch error can carry the
+  // webhook address, a secret, and Discord's answer is not ours to log.
+  let failure: { status: number } | { code: string };
   try {
     const response = await fetch(webhookUrl, {
       method: "POST",
@@ -142,15 +145,20 @@ export async function sendSimpleDiscordNotification(reviewUrl: string): Promise<
       body: JSON.stringify(payload),
     });
 
-    if (!response.ok) {
-      throw new Error(`Discord webhook failed: ${response.status} ${response.statusText}`);
+    if (response.ok) {
+      console.log("✅ Simple Discord notification sent successfully");
+      return;
     }
-
-    console.log("✅ Simple Discord notification sent successfully");
+    await response.body?.cancel();
+    failure = { status: response.status };
   } catch (error) {
-    console.error("❌ Failed to send Discord notification:", error);
-    throw error;
+    failure = { code: safeErrorCode(error) };
   }
+
+  console.error("❌ Failed to send Discord notification:", failure);
+  // Still rejects, with a new error that holds the status or the code and
+  // nothing of the one that was caught.
+  throw Object.assign(new Error("Discord webhook failed"), failure);
 }
 
 // Send Discord webhook notification
@@ -204,12 +212,14 @@ export async function sendReviewNotification(data: ReviewNotificationData): Prom
       console.log("✅ Discord notification sent successfully");
       return true;
     } else {
-      const errorText = await response.text();
-      console.error("❌ Discord webhook failed:", response.status, errorText);
+      // Only the status: Discord's answer is not ours to log.
+      await response.body?.cancel();
+      console.error("❌ Discord webhook failed:", { status: response.status });
       return false;
     }
   } catch (error) {
-    console.error("❌ Error sending Discord notification:", error);
+    // Only a code: a fetch error can carry the webhook address, a secret.
+    console.error("❌ Error sending Discord notification:", { code: safeErrorCode(error) });
     return false;
   }
 }
