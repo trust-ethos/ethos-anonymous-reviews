@@ -1364,3 +1364,318 @@ Deno.test("a review whose Discord notice fails is still a posted review", async 
     });
   }
 });
+
+// A Discord webhook address is itself the credential: whoever has it can post
+// to the channel. Deno's fetch error names the address it was sent to, so a
+// failed notice may log a status or a safe code and nothing else.
+
+/** A recognisable answer from Discord that is not ours to log. */
+const DISCORD_404_BODY = '{"message":"Unknown Webhook 7f3a-marker","code":10015}';
+
+/** The real timer: withFakes turns setTimeout off while it runs. */
+const realSetTimeout = globalThis.setTimeout;
+
+/** Lets a promise nobody awaits settle, and an unhandled rejection be raised. */
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => realSetTimeout(() => resolve(), 0));
+}
+
+/**
+ * Everything a logged or thrown value could show, as text: a string as it is,
+ * and an object inspected in depth along with every own property, and an
+ * error's message, stack and cause, however deep they sit.
+ */
+function everythingIn(value: unknown, seen = new Set<unknown>()): string {
+  if (typeof value === "string") return value;
+  if (value === null || typeof value !== "object") return String(value);
+  if (seen.has(value)) return "";
+  seen.add(value);
+  const parts = [Deno.inspect(value, { depth: 12, showHidden: true })];
+  if (value instanceof Error) {
+    parts.push(value.name, value.message, String(value.stack));
+    parts.push(everythingIn(value.cause, seen));
+  }
+  for (const key of Reflect.ownKeys(value)) {
+    parts.push(everythingIn(Reflect.get(value, key), seen));
+  }
+  return parts.join("\n");
+}
+
+/**
+ * Replaces every console method (not only the five withFakes captures) for
+ * the length of `fn` and returns what each call was given, as text.
+ */
+async function watchingConsole(fn: () => Promise<void>): Promise<string[]> {
+  const lines: string[] = [];
+  const target = console as unknown as Record<string, unknown>;
+  const replaced = new Map<string, unknown>();
+  for (const name of Object.keys(target)) {
+    if (typeof target[name] !== "function") continue;
+    replaced.set(name, target[name]);
+    target[name] = (...args: unknown[]) => {
+      lines.push(args.map((arg) => everythingIn(arg)).join(" "));
+    };
+  }
+  try {
+    await fn();
+  } finally {
+    for (const [name, method] of replaced) target[name] = method;
+  }
+  return lines;
+}
+
+function assertNoWebhookAddress(texts: string[], what: string) {
+  for (const text of texts) {
+    assert(!text.includes(FAKE_WEBHOOK), `${what}: webhook address`);
+    assert(!text.includes("discord.invalid"), `${what}: webhook host`);
+    assert(!text.includes("/api/webhooks/"), `${what}: webhook path`);
+    assert(!text.includes("connection reset"), `${what}: fetch error text`);
+    assert(!text.includes("7f3a-marker"), `${what}: Discord's answer`);
+  }
+}
+
+const REVIEW_NOTICE = {
+  sentiment: "positive" as const,
+  title: "A fair title",
+  description: "A fair description.",
+  reviewerReputationLevel: "reputable",
+  targetUsername: "target_handle",
+  transactionHash: "0xfake",
+  reviewId: "4242",
+};
+
+const SLASH_NOTICE = {
+  title: "A fair title",
+  description: "A fair description.",
+  reviewerReputationLevel: "reputable",
+  targetUsername: "target_handle",
+};
+
+/**
+ * The three functions that call the webhook. Each resolves to what the
+ * sender returned, or to the error it rejected with.
+ */
+const WEBHOOK_SENDERS: [string, () => Promise<unknown>][] = [
+  [
+    "sendSimpleDiscordNotification",
+    () =>
+      sendSimpleDiscordNotification(
+        "https://app.ethos.network/activity/review/4242",
+      ).then(() => "sent", (error) => error),
+  ],
+  ["sendReviewNotification", () => sendReviewNotification(REVIEW_NOTICE)],
+  ["sendSlashNotification", () => sendSlashNotification(SLASH_NOTICE)],
+];
+
+for (const [name, send] of WEBHOOK_SENDERS) {
+  Deno.test(`${name}: a fetch error that names the webhook address logs a safe code and no address`, async () => {
+    await withFakes({}, async (world) => {
+      world.webhookFailure = webhookFetchError();
+      let outcome: unknown;
+      const lines = await watchingConsole(async () => {
+        outcome = await send();
+      });
+      assertEquals(world.discord.length, 1);
+      assertNoWebhookAddress(lines, name);
+      assert(
+        lines.some((line) => /code: "TypeError"/.test(line)),
+        `${name}: no safe code logged`,
+      );
+      // It failed as before: false, or a rejection for the live sender, and
+      // what it rejects with holds nothing of the fetch error either.
+      if (name === "sendSimpleDiscordNotification") {
+        assert(outcome instanceof Error, `${name}: did not reject`);
+        assertNoWebhookAddress([everythingIn(outcome)], `${name} rejection`);
+        assertEquals(outcome.cause, undefined);
+      } else {
+        assertEquals(outcome, false);
+      }
+    });
+  });
+
+  Deno.test(`${name}: a 404 from Discord logs the status and not Discord's answer`, async () => {
+    await withFakes({}, async (world) => {
+      world.webhookFailure = { status: 404, body: DISCORD_404_BODY };
+      let outcome: unknown;
+      const lines = await watchingConsole(async () => {
+        outcome = await send();
+      });
+      assertEquals(world.discord.length, 1);
+      assertNoWebhookAddress(lines, name);
+      assert(
+        lines.some((line) => /status: 404/.test(line)),
+        `${name}: status not logged`,
+      );
+      assert(!lines.some((line) => /sent successfully/.test(line)), name);
+      if (name === "sendSimpleDiscordNotification") {
+        assert(outcome instanceof Error, `${name}: did not reject`);
+        assertNoWebhookAddress([everythingIn(outcome)], `${name} rejection`);
+      } else {
+        assertEquals(outcome, false);
+      }
+    });
+  });
+}
+
+Deno.test("a review whose Discord notice fails is answered as when it succeeds, with no webhook address logged", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (event: PromiseRejectionEvent) => {
+    event.preventDefault();
+    unhandled.push(event.reason);
+  };
+  globalThis.addEventListener("unhandledrejection", onUnhandled);
+  try {
+    const answers: Record<string, unknown> = {};
+    for (
+      const [what, failure, logged] of [
+        ["webhook answers 204", undefined, /sent successfully/],
+        ["webhook fetch throws", webhookFetchError(), /code: "TypeError"/],
+        [
+          "webhook answers 404",
+          { status: 404, body: DISCORD_404_BODY },
+          /status: 404/,
+        ],
+      ] as [string, World["webhookFailure"], RegExp][]
+    ) {
+      const { reviewerXId, directory } = people();
+      await withFakes(directory, async (world) => {
+        world.webhookFailure = failure;
+        world.reviewId = 4242;
+        let result: Awaited<ReturnType<typeof postReview>> | undefined;
+        const lines = await watchingConsole(async () => {
+          result = await postReview(reviewerXId, reviewBody());
+          // The notice is not awaited by the route; let it finish.
+          await nextTask();
+          await nextTask();
+        });
+        assertEquals(result?.status, 200, what);
+        answers[what] = result?.body;
+        assertNoWebhookAddress([...lines, JSON.stringify(result)], what);
+        assert(lines.some((line) => logged.test(line)), `${what}: log`);
+        if (failure) {
+          assert(!lines.some((line) => /sent successfully/.test(line)), what);
+          // The route's own line is there too, with a code.
+          assert(
+            lines.some((line) =>
+              /notification failed \(non-critical\): \{ code: "\w+" \}/
+                .test(line)
+            ),
+            `${what}: route log`,
+          );
+        }
+        // Sent once, never again.
+        assertEquals(world.discord.length, 1, what);
+        assertEquals(unhandled, [], `${what}: unhandled rejection`);
+      });
+    }
+    assertEquals(answers["webhook answers 204"], {
+      success: true,
+      transactionHash: "0xfake",
+      reviewId: 4242,
+      message: "Review submitted and confirmed! You can view it on Ethos.",
+      links: {
+        basescan: "https://basescan.org/tx/0xfake",
+        ethosReview: "https://app.ethos.network/activity/review/4242",
+      },
+    });
+    assertEquals(answers["webhook answers 404"], answers["webhook answers 204"]);
+    assertEquals(answers["webhook fetch throws"], answers["webhook answers 204"]);
+  } finally {
+    globalThis.removeEventListener("unhandledrejection", onUnhandled);
+  }
+});
+
+Deno.test("a notice Discord accepts still carries the same message from each sender", async () => {
+  await withFakes({}, async (world) => {
+    await sendSimpleDiscordNotification(
+      "https://app.ethos.network/activity/review/4242",
+    );
+    assertEquals(await sendReviewNotification(REVIEW_NOTICE), true);
+    assertEquals(await sendSlashNotification(SLASH_NOTICE), true);
+    assertEquals(world.lookups, [FAKE_WEBHOOK, FAKE_WEBHOOK, FAKE_WEBHOOK]);
+
+    // The embeds are stamped with the time they were made.
+    const timestamps: unknown[] = [];
+    const sent = world.discord.map((payload) => ({
+      ...payload,
+      embeds: (payload.embeds as Record<string, unknown>[] | undefined)?.map(
+        ({ timestamp, ...embed }) => {
+          timestamps.push(timestamp);
+          return embed;
+        },
+      ),
+    }));
+    assertEquals(timestamps.length, 2);
+    for (const timestamp of timestamps) {
+      assertEquals(new Date(String(timestamp)).toISOString(), timestamp);
+    }
+
+    assertEquals(sent, [
+      {
+        content: "https://app.ethos.network/activity/review/4242",
+        allowed_mentions: { parse: [] },
+        embeds: undefined,
+      },
+      {
+        content:
+          "📋 **New Anonymous Review for @target_handle**\n\nhttps://app.ethos.network/profile/x/target_handle",
+        embeds: [{
+          title: "New Positive Anonymous Review",
+          description:
+            "A **Reputable+** user left an anonymous review for **@target_handle**",
+          color: 0x22c55e,
+          fields: [
+            { name: "Reviewer Level", value: "Reputable+", inline: true },
+            { name: "Sentiment", value: "Positive", inline: true },
+            { name: "Review Title", value: "A fair title", inline: false },
+            {
+              name: "Review Description",
+              value: "A fair description.",
+              inline: false,
+            },
+            {
+              name: "Blockchain Transaction",
+              value: "[View on BaseScan](https://basescan.org/tx/0xfake)",
+              inline: true,
+            },
+            {
+              name: "Ethos Review",
+              value:
+                "[View on Ethos](https://app.ethos.network/activity/review/4242)",
+              inline: true,
+            },
+          ],
+          footer: { text: "Ethos Anonymous Reviews" },
+        }],
+        allowed_mentions: { parse: [] },
+      },
+      {
+        content:
+          "🔥 **New Slash Request for @target_handle**\n\nhttps://app.ethos.network/profile/x/target_handle",
+        embeds: [{
+          title: "🔥 New Slash Request",
+          description:
+            "A **Reputable+** user has requested a slash for **@target_handle**",
+          color: 0xef4444,
+          fields: [
+            { name: "Requester Level", value: "Reputable+", inline: true },
+            { name: "Target User", value: "@target_handle", inline: true },
+            { name: "Slash Title", value: "A fair title", inline: false },
+            {
+              name: "Slash Description",
+              value: "A fair description.",
+              inline: false,
+            },
+            {
+              name: "Action Required",
+              value: "This slash request needs manual review and processing.",
+              inline: false,
+            },
+          ],
+          footer: { text: "Ethos Anonymous Reviews - Slash Request" },
+        }],
+        allowed_mentions: { parse: [] },
+      },
+    ]);
+  });
+});

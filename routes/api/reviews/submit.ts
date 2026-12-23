@@ -409,7 +409,8 @@ export const handler: Handlers = {
         const reviewUrl = `https://app.ethos.network/activity/review/${result.reviewId}`;
         
         sendSimpleDiscordNotification(reviewUrl).catch(error => {
-          console.error("⚠️ Discord notification failed (non-critical):", error);
+          // Only a code: the error is not logged, whatever it holds.
+          console.error("⚠️ Discord notification failed (non-critical):", { code: safeErrorCode(error) });
         });
       } else {
         console.log("⚠️ Skipping Discord notification - no review ID available");
