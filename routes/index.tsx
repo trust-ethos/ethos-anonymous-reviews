@@ -49,10 +49,9 @@ export default function Home() {
           <h1 class="e-text h2 mt-4">Submit an anonymous review</h1>
           <p class="e-text md body mt-2">
             Anyone with an {MIN_SCORE_PHRASE}{" "}
-            can use this functionality to write reviews without revealing
-            their identity. This app does not
-            store any logs or information about who logs in or writes the
-            reviews.
+            can use this functionality to write reviews without revealing their
+            identity. This app does not store any logs or information about who
+            logs in or writes the reviews.
           </p>
 
           <div class="mt-6">
