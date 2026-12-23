@@ -147,23 +147,37 @@ export const handler: Handlers = {
         });
       }
 
-      // 10. Send Discord notification for slash request (level from the server lookup only)
+      // 10. Send the slash request to Discord (level from the server lookup only).
+      // That one message is the whole request: nothing else stores it, so the
+      // answer is success only when Discord took it.
       const reviewerReputationLevel = reputation.level;
-      
+
+      let sent = false;
       try {
-        await sendSlashNotification({
+        sent = await sendSlashNotification({
           title: body.title,
           description: body.description,
           reviewerReputationLevel: reviewerReputationLevel,
           targetUsername: body.profileUsername,
           // REMOVED: requesterUsername - this was breaking anonymity!
         });
-        console.log("✅ Slash Discord notification sent");
       } catch (discordError) {
-        console.error("❌ Failed to send Discord notification:", discordError);
-        // Don't fail the request if Discord fails - slash request is still recorded
+        console.error("❌ Slash Discord notification failed:", { code: safeErrorCode(discordError) });
       }
 
+      if (!sent) {
+        // Not "it was not sent": a connection can drop after Discord took the
+        // message. Never sent again from here, which could post it twice.
+        console.error("❌ Slash request not confirmed as sent to Discord");
+        return new Response(JSON.stringify({
+          error: "We couldn't confirm your slash request was sent. Please try again later.",
+        }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      console.log("✅ Slash Discord notification sent");
       console.log("✅ Slash request processed successfully");
 
       return new Response(JSON.stringify({

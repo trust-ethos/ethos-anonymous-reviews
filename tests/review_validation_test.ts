@@ -58,6 +58,9 @@ interface ContractCall {
 /** Stands in for the Discord webhook. Nothing is ever sent to it. */
 const FAKE_WEBHOOK = "https://discord.invalid/api/webhooks/1/fake";
 
+/** The review contract's address when the environment names none. */
+const REVIEW_CONTRACT = "0x6D3A8Fd5cF89f9a429BFaDFd970968F646AFF325";
+
 interface DiscordPayload {
   content?: string;
   embeds?: unknown[];
@@ -78,6 +81,15 @@ interface World {
   discord: DiscordPayload[];
   /** Set to make the simulated addReview call fail with this error. */
   simulationError?: Error;
+  /**
+   * Set to make the fake Discord webhook fail: an Error is thrown by fetch, a
+   * status and body are answered. Unset, it answers 204 as Discord does.
+   */
+  webhookFailure?: Error | { status: number; body: string };
+  /** Set to make the confirmed receipt carry a ReviewCreated event. */
+  reviewId?: number;
+  /** The fake environment; change it to take a setting away. */
+  env: Record<string, string>;
   chain: Blockchain;
 }
 
@@ -130,7 +142,14 @@ async function withFakes<T>(
   }
   const { reviewChain } = chain;
   const realConnect = reviewChain.connect;
-  const world: World = { calls: [], lookups: [], logs: [], discord: [], chain };
+  const world: World = {
+    calls: [],
+    lookups: [],
+    logs: [],
+    discord: [],
+    env,
+    chain,
+  };
   const capture = (...args: unknown[]) => {
     world.logs.push(
       args.map((arg) => typeof arg === "string" ? arg : Deno.inspect(arg))
@@ -165,7 +184,13 @@ async function withFakes<T>(
     }
     if (url === FAKE_WEBHOOK) {
       world.discord.push(JSON.parse(String(init?.body)));
-      return Promise.resolve(new Response(null, { status: 204 }));
+      const failure = world.webhookFailure;
+      if (failure instanceof Error) return Promise.reject(failure);
+      return Promise.resolve(
+        failure
+          ? new Response(failure.body, { status: failure.status })
+          : new Response(null, { status: 204 }),
+      );
     }
     return Promise.reject(new Error(`unexpected request to ${url}`));
   }) as typeof fetch;
@@ -175,7 +200,13 @@ async function withFakes<T>(
     return Promise.resolve({
       hash: "0xfake",
       wait: () =>
-        Promise.resolve({ confirmations: 3, hash: "0xfake", logs: [] }),
+        Promise.resolve({
+          confirmations: 3,
+          hash: "0xfake",
+          logs: world.reviewId === undefined
+            ? []
+            : [{ address: REVIEW_CONTRACT, topics: [], data: "0x" }],
+        }),
     });
   };
   addReview.staticCall = (...args: unknown[]) => {
@@ -205,8 +236,21 @@ async function withFakes<T>(
         ),
     },
   };
+  // Reads the one fake log above as the review's ReviewCreated event.
+  const parseLog = () => ({
+    name: "ReviewCreated",
+    signature: "ReviewCreated",
+    args: {
+      reviewId: world.reviewId,
+      author: "0x" + "ab".repeat(20),
+      attestationHash: "0x",
+      subject: "0x" + "00".repeat(20),
+      score: 2,
+      profileId: 0,
+    },
+  });
   reviewChain.connect = () =>
-    ({ addReview, runner, interface: { fragments: [] } }) as unknown as
+    ({ addReview, runner, interface: { fragments: [], parseLog } }) as unknown as
       ReturnType<typeof realConnect>;
 
   try {
@@ -1153,4 +1197,170 @@ Deno.test("every Discord webhook message carries allowed_mentions with an empty 
     assertEquals(sent, false);
     assertEquals(world.discord.length, 3);
   });
+});
+
+// A slash request is one Discord message and is stored nowhere else, so the
+// route may only say it went through when Discord took it.
+
+const SLASH_SUCCESS = {
+  success: true,
+  message:
+    "Slash request submitted successfully! We will review and process your request manually.",
+  profileUsername: "target_handle",
+};
+
+/** What Discord's error body and a fetch error can carry; never to be logged. */
+const DISCORD_ERROR_BODY = '{"message":"Unknown Webhook","code":10015}';
+
+/** As Deno's fetch fails: the message names the address it was sent to. */
+function webhookFetchError(): Error {
+  return new TypeError(
+    `error sending request for url (${FAKE_WEBHOOK}): connection reset`,
+  );
+}
+
+type SlashResult = Awaited<ReturnType<typeof postSlash>>;
+
+/** A 5xx with a plain error and nothing that reads as success. */
+function assertSlashNotConfirmed(result: SlashResult, what: string) {
+  assert(result.status >= 500 && result.status < 600, `${what}: status`);
+  assertEquals(Object.keys(result.body), ["error"], what);
+  assertStringIncludes(result.body.error, "couldn't confirm", what);
+  assertStringIncludes(result.body.error, "try again later", what);
+}
+
+const SAID_SENT = /notification sent|sent successfully|processed successfully/i;
+
+Deno.test("a slash request Discord answers with an error is not reported as sent", async () => {
+  const { reviewerXId, directory } = people();
+  await withFakes(directory, async (world) => {
+    world.webhookFailure = { status: 500, body: DISCORD_ERROR_BODY };
+    const result = await postSlash(reviewerXId, reviewBody());
+    assertSlashNotConfirmed(result, "webhook answers 500");
+    // It was tried once and not sent again.
+    assertEquals(world.discord.length, 1);
+  });
+});
+
+Deno.test("a slash request whose webhook call throws is not reported as sent", async () => {
+  const { reviewerXId, directory } = people();
+  await withFakes(directory, async (world) => {
+    world.webhookFailure = webhookFetchError();
+    const result = await postSlash(reviewerXId, reviewBody());
+    assertSlashNotConfirmed(result, "webhook fetch throws");
+    assertEquals(world.discord.length, 1);
+  });
+});
+
+Deno.test("a slash request is not reported as sent when Discord is not set up or is turned off", async () => {
+  for (
+    const [what, change] of [
+      ["no webhook address", (env) => delete env.DISCORD_WEBHOOK_URL],
+      [
+        "notifications off",
+        (env) => env.ENABLE_DISCORD_NOTIFICATIONS = "false",
+      ],
+    ] as [string, (env: Record<string, string>) => void][]
+  ) {
+    const { reviewerXId, directory } = people();
+    await withFakes(directory, async (world) => {
+      change(world.env);
+      const result = await postSlash(reviewerXId, reviewBody());
+      assertSlashNotConfirmed(result, what);
+      assertEquals(world.discord, [], what);
+      assert(!world.logs.some((line) => SAID_SENT.test(line)), what);
+    });
+  }
+});
+
+Deno.test("a slash request Discord accepts still answers 200 with one message", async () => {
+  const { reviewerXId, directory } = people();
+  await withFakes(directory, async (world) => {
+    const result = await postSlash(reviewerXId, reviewBody());
+    assertEquals(result.status, 200);
+    assertEquals(result.body, SLASH_SUCCESS);
+    assertEquals(world.discord.length, 1);
+    assert(world.logs.some((line) => SAID_SENT.test(line)));
+  });
+});
+
+Deno.test("a failed slash send logs no webhook address, no reviewer and no success", async () => {
+  for (
+    const [what, failure] of [
+      ["webhook answers 500", { status: 500, body: DISCORD_ERROR_BODY }],
+      ["webhook fetch throws", webhookFetchError()],
+    ] as [string, World["webhookFailure"]][]
+  ) {
+    const { reviewerXId, directory } = people();
+    await withFakes(directory, async (world) => {
+      world.webhookFailure = failure;
+      await postSlash(reviewerXId, reviewBody());
+      assert(world.logs.length > 0, what);
+      for (const line of world.logs) {
+        assert(!line.includes(FAKE_WEBHOOK), `${what}: webhook address`);
+        assert(!line.includes("discord.invalid"), `${what}: webhook host`);
+        assert(!line.includes(reviewerXId), `${what}: reviewer's X id`);
+        assert(!line.includes("reviewer_handle"), `${what}: reviewer's handle`);
+        assert(!line.includes("Unknown Webhook"), `${what}: Discord's answer`);
+        assert(!line.includes("connection reset"), `${what}: fetch error`);
+        assert(!SAID_SENT.test(line), `${what}: says it was sent: ${line}`);
+      }
+      // The failure itself is still logged, by status or by error code.
+      assert(
+        world.logs.some((line) =>
+          /slash/i.test(line) && /status: 500|code: "TypeError"/.test(line)
+        ),
+        what,
+      );
+    });
+  }
+});
+
+Deno.test("a failed slash send still counts towards the 3 an hour limit", async () => {
+  const { reviewerXId, directory } = people();
+  await withFakes(directory, async (world) => {
+    world.webhookFailure = { status: 500, body: DISCORD_ERROR_BODY };
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const result = await postSlash(reviewerXId, reviewBody());
+      assertSlashNotConfirmed(result, `attempt ${attempt}`);
+    }
+    const fourth = await postSlash(reviewerXId, reviewBody());
+    assertEquals(fourth.status, 429);
+    assertEquals(world.discord.length, 3);
+  });
+});
+
+Deno.test("a review whose Discord notice fails is still a posted review", async () => {
+  for (
+    const [what, failure] of [
+      ["webhook answers 500", { status: 500, body: DISCORD_ERROR_BODY }],
+      ["webhook fetch throws", webhookFetchError()],
+      ["webhook answers 204", undefined],
+    ] as [string, World["webhookFailure"]][]
+  ) {
+    const { reviewerXId, directory } = people();
+    await withFakes(directory, async (world) => {
+      world.webhookFailure = failure;
+      world.reviewId = 4242;
+      const result = await postReview(reviewerXId, reviewBody());
+      // The notice is not awaited by the route; let it finish.
+      await new Promise((resolve) => queueMicrotask(() => resolve(null)));
+      assertEquals(result.status, 200, what);
+      assertEquals(result.body, {
+        success: true,
+        transactionHash: "0xfake",
+        reviewId: 4242,
+        message: "Review submitted and confirmed! You can view it on Ethos.",
+        links: {
+          basescan: "https://basescan.org/tx/0xfake",
+          ethosReview: "https://app.ethos.network/activity/review/4242",
+        },
+      }, what);
+      assertEquals(world.calls.map((call) => call.kind), ["simulate", "send"]);
+      assertEquals(world.discord, [{
+        content: "https://app.ethos.network/activity/review/4242",
+        allowed_mentions: { parse: [] },
+      }], what);
+    });
+  }
 });

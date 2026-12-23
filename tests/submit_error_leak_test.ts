@@ -124,6 +124,9 @@ interface World {
   onLog?: (line: string) => void;
 }
 
+/** Stands in for the Discord webhook. Nothing is ever sent to it. */
+const FAKE_WEBHOOK = "https://discord.invalid/api/webhooks/1/fake";
+
 function randomDigits(): string {
   return String(crypto.getRandomValues(new Uint32Array(2)).join(""));
 }
@@ -270,6 +273,10 @@ async function withWorld<T>(fn: (world: World) => Promise<T>): Promise<T> {
           userkeys: [`service:x.com:${key}`],
         };
       return Promise.resolve(Response.json([record]));
+    }
+    // The fake Discord webhook, reached only by a test that sets its address.
+    if (url === FAKE_WEBHOOK) {
+      return Promise.resolve(new Response(null, { status: 204 }));
     }
     return Promise.reject(new Error(`unexpected request to ${url}`));
   }) as typeof fetch;
@@ -675,8 +682,9 @@ Deno.test("the slash route's unexpected failure gives a plain 500 with no detail
     const line = failureLine(world, "Slash request failed");
     assert(/code: "UNKNOWN_ERROR"/.test(line));
   });
-  // And the route still works when nothing fails.
+  // And the route still works when nothing fails: Discord takes the request.
   await withWorld(async (world) => {
+    world.env.DISCORD_WEBHOOK_URL = FAKE_WEBHOOK;
     const result = await post(world, "slash");
     assertEquals(result.status, 200);
     assertEquals(result.body.success, true);
