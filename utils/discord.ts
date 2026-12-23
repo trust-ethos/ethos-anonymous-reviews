@@ -245,11 +245,20 @@ export async function testDiscordWebhook(): Promise<boolean> {
   return await sendReviewNotification(testData);
 }
 
+// Heads the embed's description, so a reader can tell that everything under
+// it is the requester's own text and not the app's.
+const SLASH_DESCRIPTION_LABEL = "**Slash Description** (the requester's own words):\n";
+
 // Create Discord embed for slash notification
 function createSlashEmbed(data: SlashNotificationData): DiscordEmbed {
   const embed: DiscordEmbed = {
     title: "🔥 New Slash Request",
-    description: `A **Reputable+** user has requested a slash for **@${data.targetUsername}**`,
+    // The whole text, never cut: this message is the only copy of the request.
+    // It goes in the embed's description, where Discord takes 4,096 characters
+    // (a field takes 1,024) and the route accepts 2,000. Text Discord would
+    // not take is refused by Discord and the route then answers that the
+    // request was not sent, so nothing is ever lost quietly.
+    description: SLASH_DESCRIPTION_LABEL + data.description,
     color: 0xef4444, // Red color for slash requests
     fields: [
       {
@@ -265,11 +274,6 @@ function createSlashEmbed(data: SlashNotificationData): DiscordEmbed {
       {
         name: "Slash Title",
         value: data.title.length > 256 ? data.title.substring(0, 253) + "..." : data.title,
-        inline: false
-      },
-      {
-        name: "Slash Description",
-        value: data.description.length > 1000 ? data.description.substring(0, 997) + "..." : data.description,
         inline: false
       },
       {

@@ -1655,17 +1655,12 @@ Deno.test("a notice Discord accepts still carries the same message from each sen
         embeds: [{
           title: "🔥 New Slash Request",
           description:
-            "A **Reputable+** user has requested a slash for **@target_handle**",
+            "**Slash Description** (the requester's own words):\nA fair description.",
           color: 0xef4444,
           fields: [
             { name: "Requester Level", value: "Reputable+", inline: true },
             { name: "Target User", value: "@target_handle", inline: true },
             { name: "Slash Title", value: "A fair title", inline: false },
-            {
-              name: "Slash Description",
-              value: "A fair description.",
-              inline: false,
-            },
             {
               name: "Action Required",
               value: "This slash request needs manual review and processing.",
@@ -1677,5 +1672,220 @@ Deno.test("a notice Discord accepts still carries the same message from each sen
         allowed_mentions: { parse: [] },
       },
     ]);
+  });
+});
+
+// A slash request is one Discord message and is stored nowhere else, so the
+// message has to carry the whole description: every character the route
+// accepts, in one message, inside the limits Discord publishes for an embed
+// (https://docs.discord.com/developers/resources/message, "Embed Limits").
+
+/** What the app writes above the requester's text in the embed. */
+const SLASH_DESCRIPTION_LABEL =
+  "**Slash Description** (the requester's own words):\n";
+
+const DISCORD_EMBED_LIMITS = {
+  title: 256,
+  description: 4096,
+  fields: 25,
+  fieldName: 256,
+  fieldValue: 1024,
+  footerText: 2048,
+  total: 6000,
+};
+
+interface SentEmbed {
+  title: string;
+  description: string;
+  color: number;
+  fields: { name: string; value: string; inline: boolean }[];
+  timestamp: string;
+  footer: { text: string };
+}
+
+/** The one embed of the one message a slash request sent. */
+function onlySlashEmbed(world: World): SentEmbed {
+  assertEquals(world.discord.length, 1, "one message");
+  const [payload] = world.discord;
+  assertEquals(payload.embeds?.length, 1, "one embed");
+  return payload.embeds![0] as SentEmbed;
+}
+
+/** `length` characters as the route counts them, built from `unit`. */
+function textOf(length: number, unit: string): string {
+  const whole = unit.repeat(Math.floor(length / unit.length));
+  const text = whole + "x".repeat(length - whole.length);
+  assertEquals(text.length, length);
+  assert(text.isWellFormed());
+  return text;
+}
+
+const LONG_PLAIN = textOf(
+  2000,
+  "On the 3rd they promised refunds and never paid. ",
+);
+// Emoji, Japanese, Russian, Arabic, and both kinds of line break.
+const LONG_MIXED = textOf(
+  2000,
+  "証拠はこちら 🔥🧵\nДоказательства здесь.\r\nالدليل هنا ✅\n\n",
+);
+
+/** Posts a slash request and answers the embed Discord was sent. */
+async function slashEmbedFor(
+  overrides: Record<string, unknown>,
+  check: (embed: SentEmbed, world: World, reviewerXId: string) => void,
+) {
+  const { reviewerXId, directory } = people();
+  directory[HANDLE_OF_20] = directory.target_handle;
+  await withFakes(directory, async (world) => {
+    const result = await postSlash(reviewerXId, reviewBody(overrides));
+    assertEquals(result.status, 200);
+    check(onlySlashEmbed(world), world, reviewerXId);
+  });
+}
+
+Deno.test("a 2,000-character slash description reaches Discord complete and unchanged", async () => {
+  await slashEmbedFor({ description: LONG_PLAIN }, (embed, world) => {
+    assertEquals(embed.description, SLASH_DESCRIPTION_LABEL + LONG_PLAIN);
+    // Once, and nowhere cut short.
+    const sent = JSON.stringify(world.discord);
+    assertEquals(sent.split(JSON.stringify(LONG_PLAIN).slice(1, -1)).length, 2);
+    for (const field of embed.fields) {
+      assert(!field.value.endsWith("..."), field.name);
+    }
+    // The description is the person's own: it is never logged.
+    for (const line of world.logs) {
+      assert(!line.includes(LONG_PLAIN.slice(0, 40)), "description logged");
+    }
+  });
+});
+
+Deno.test("a 2,000-character slash description with emoji, other scripts and line breaks reaches Discord complete and unchanged", async () => {
+  for (const sample of ["🔥", "証拠", "Доказательства", "الدليل", "\r\n", "\n\n"]) {
+    assert(LONG_MIXED.includes(sample), sample);
+  }
+  await slashEmbedFor({ description: LONG_MIXED }, (embed) => {
+    assertEquals(embed.description, SLASH_DESCRIPTION_LABEL + LONG_MIXED);
+    assert(embed.description.isWellFormed());
+  });
+});
+
+Deno.test("a short slash request still arrives with its title, target, level and the action line", async () => {
+  await slashEmbedFor({}, ({ timestamp, ...embed }, world) => {
+    assertEquals(new Date(timestamp).toISOString(), timestamp);
+    assertEquals(embed, {
+      title: "🔥 New Slash Request",
+      description: SLASH_DESCRIPTION_LABEL + "A fair description.",
+      color: 0xef4444,
+      fields: [
+        { name: "Requester Level", value: "Reputable+", inline: true },
+        { name: "Target User", value: "@target_handle", inline: true },
+        { name: "Slash Title", value: "A fair title", inline: false },
+        {
+          name: "Action Required",
+          value: "This slash request needs manual review and processing.",
+          inline: false,
+        },
+      ],
+      footer: { text: "Ethos Anonymous Reviews - Slash Request" },
+    });
+    assertEquals(
+      world.discord[0].content,
+      "🔥 **New Slash Request for @target_handle**\n\nhttps://app.ethos.network/profile/x/target_handle",
+    );
+  });
+});
+
+Deno.test("the longest slash request the route accepts stays inside Discord's embed limits", async () => {
+  for (
+    const [what, description] of [
+      ["plain", LONG_PLAIN],
+      ["mixed scripts", LONG_MIXED],
+    ]
+  ) {
+    const title = textOf(200, "Rug pull by the team. ");
+    await slashEmbedFor(
+      { profileUsername: HANDLE_OF_20, title, description },
+      (embed) => {
+        // Nothing was cut to fit.
+        assertEquals(embed.description, SLASH_DESCRIPTION_LABEL + description);
+        assertEquals(
+          embed.fields.find((field) => field.name === "Slash Title")?.value,
+          title,
+        );
+        // Counted in UTF-16 units, which is never fewer than Discord counts.
+        const limits = DISCORD_EMBED_LIMITS;
+        assert(embed.title.length <= limits.title, what);
+        assert(embed.description.length <= limits.description, what);
+        assert(embed.fields.length <= limits.fields, what);
+        assert(embed.footer.text.length <= limits.footerText, what);
+        let total = embed.title.length + embed.description.length +
+          embed.footer.text.length;
+        for (const field of embed.fields) {
+          assert(field.name.length <= limits.fieldName, field.name);
+          assert(field.value.length <= limits.fieldValue, field.name);
+          total += field.name.length + field.value.length;
+        }
+        assert(total <= limits.total, `${what}: ${total} in total`);
+      },
+    );
+  }
+});
+
+Deno.test("a full-length slash request pings nobody and says nothing of who asked", async () => {
+  await slashEmbedFor(
+    { description: "@everyone <@&123456> " + LONG_PLAIN.slice(21) },
+    (embed, world, reviewerXId) => {
+      const [payload] = world.discord;
+      assertEquals(payload.allowed_mentions, { parse: [] });
+      assertEquals(
+        Object.keys(payload).sort(),
+        ["allowed_mentions", "content", "embeds"],
+      );
+      const sent = JSON.stringify(payload);
+      assert(!sent.includes(reviewerXId), "requester's X id");
+      assert(!sent.includes("reviewer_handle"), "requester's handle");
+      assert(!sent.includes("Signed In Name"), "requester's name");
+      // Who asked is the level and nothing more.
+      assertEquals(
+        embed.fields.find((field) => field.name === "Requester Level")?.value,
+        "Reputable+",
+      );
+    },
+  );
+});
+
+Deno.test("review notices are as they were: the link alone, and the embed's description cut at 1,000", async () => {
+  const { reviewerXId, directory } = people();
+  await withFakes(directory, async (world) => {
+    world.reviewId = 4242;
+    const result = await postReview(
+      reviewerXId,
+      reviewBody({ description: LONG_PLAIN }),
+    );
+    assertEquals(result.status, 200);
+    assertEquals(world.discord, [{
+      content: "https://app.ethos.network/activity/review/4242",
+      allowed_mentions: { parse: [] },
+    }]);
+
+    // The full review is onchain, so the embed still shortens it.
+    world.discord.length = 0;
+    assertEquals(
+      await sendReviewNotification({
+        ...REVIEW_NOTICE,
+        description: LONG_PLAIN,
+      }),
+      true,
+    );
+    const [embed] = world.discord[0].embeds as SentEmbed[];
+    assertEquals(
+      embed.description,
+      "A **Reputable+** user left an anonymous review for **@target_handle**",
+    );
+    assertEquals(
+      embed.fields.find((field) => field.name === "Review Description")?.value,
+      LONG_PLAIN.slice(0, 997) + "...",
+    );
   });
 });
