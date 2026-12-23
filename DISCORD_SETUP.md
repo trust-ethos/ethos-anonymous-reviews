@@ -17,7 +17,7 @@ When a new anonymous review or slash request is submitted, your Discord channel 
 - **Request Type**: Slash request (with red color coding)
 - **Requester Level**: Reputable+ user indication (anonymous)
 - **Target Profile**: Link to the user being slashed
-- **Slash Content**: Title and description of the request
+- **Slash Content**: Title and the full description of the request, never shortened
 - **Manual Review**: Notification that manual processing is required
 
 **Privacy**: No user identity revealed - maintains complete anonymity for both reviews and slash requests
@@ -80,6 +80,15 @@ ENABLE_DISCORD_NOTIFICATIONS=false
 ENABLE_DISCORD_NOTIFICATIONS=false
 ```
 
+### Turning notifications off also turns slash requests off
+
+A slash request is one Discord message and is stored nowhere else: Discord is
+its only copy. So with `ENABLE_DISCORD_NOTIFICATIONS=false`, or with no
+`DISCORD_WEBHOOK_URL` set, the app refuses every slash request: the person gets
+an error ("We couldn't confirm your slash request was sent. Please try again
+later.") and nothing is kept. Reviews are not affected: they are onchain and
+only lose their notice.
+
 ## 🎨 Notification Example
 
 Here's what a Discord notification looks like:
@@ -119,7 +128,7 @@ The Discord notifications are designed to maintain anonymity:
 - ✅ **No user identity revealed** - only reputation level shown
 - ✅ **No authentication data** - no usernames or IDs
 - ✅ **Public information only** - review content and blockchain data
-- ✅ **Non-blocking** - notification failures don't affect review submission
+- ✅ **Non-blocking, for reviews only** - a notification failure doesn't affect review submission. A slash request is the opposite: the Discord message is the request itself, so when it can't be sent (Discord answers with an error, notifications are off, or no webhook address is set) the request is refused
 
 ## 🛠 Troubleshooting
 
