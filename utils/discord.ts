@@ -1,7 +1,7 @@
 // Discord webhook notifications for anonymous reviews
 // Sends notifications without revealing user identity
 
-import { isXHandle } from "./security.ts";
+import { isXHandle, safeErrorCode } from "./security.ts";
 
 interface DiscordWebhookPayload {
   content?: string;
@@ -325,12 +325,14 @@ export async function sendSlashNotification(data: SlashNotificationData): Promis
       console.log("✅ Discord slash notification sent successfully");
       return true;
     } else {
-      const errorText = await response.text();
-      console.error("❌ Discord slash webhook failed:", response.status, errorText);
+      // Only the status: Discord's answer is not ours to log.
+      await response.body?.cancel();
+      console.error("❌ Discord slash webhook failed:", { status: response.status });
       return false;
     }
   } catch (error) {
-    console.error("❌ Error sending Discord slash notification:", error);
+    // Only a code: a fetch error can carry the webhook address, a secret.
+    console.error("❌ Error sending Discord slash notification:", { code: safeErrorCode(error) });
     return false;
   }
 } 
