@@ -6,6 +6,12 @@ import { MIN_SCORE_PHRASE } from "../utils/score_levels.ts";
 // the same token (--ethos-bg-base, dark) from the design system's constants.
 const THEME_COLOR = ethosDark.bg.base;
 
+// The picture on the link card, as a full address: the crawlers that draw previews on X, Slack, Discord
+// and Telegram do not resolve a relative path. The origin is fixed on purpose, never read from the
+// request, so the backup Deno address or a proxy passing plain http cannot change it.
+const PUBLIC_ORIGIN = "https://anon.ethos.network";
+const CARD_IMAGE = `${PUBLIC_ORIGIN}/anonymous-figure.png`;
+
 // What search engines and link previews say about the page, including who can post.
 const DESCRIPTION =
   `Submit anonymous reviews for Ethos profiles. Anyone with an ${MIN_SCORE_PHRASE} can give feedback without revealing their identity.`;
@@ -28,10 +34,10 @@ export default function App({ Component, url }: PageProps) {
         <meta property="og:description" content={DESCRIPTION} />
         <meta property="og:type" content="website" />
         <meta property="og:url" content={url.href} />
-        <meta property="og:image" content="/anonymous-figure.png" />
+        <meta property="og:image" content={CARD_IMAGE} />
         <meta property="og:image:alt" content="Anonymous figure representing anonymous reviews" />
-        <meta property="og:image:width" content="1200" />
-        <meta property="og:image:height" content="630" />
+        <meta property="og:image:width" content="1011" />
+        <meta property="og:image:height" content="654" />
         <meta property="og:site_name" content="Ethos Anonymous Reviews" />
         <meta property="og:locale" content="en_US" />
         
@@ -39,7 +45,7 @@ export default function App({ Component, url }: PageProps) {
         <meta name="twitter:card" content="summary_large_image" />
         <meta name="twitter:title" content="Ethos Anonymous Reviews" />
         <meta name="twitter:description" content={DESCRIPTION} />
-        <meta name="twitter:image" content="/anonymous-figure.png" />
+        <meta name="twitter:image" content={CARD_IMAGE} />
         <meta name="twitter:image:alt" content="Anonymous figure representing anonymous reviews" />
         
         {/* Additional Meta Tags */}
