@@ -1,6 +1,7 @@
 import { useSignal } from "@preact/signals";
 import { Signal } from "@preact/signals";
 import { useEffect } from "preact/hooks";
+import { scoreColor, scoreLabel } from "../utils/score_levels.ts";
 
 interface EthosProfile {
   id: number;
@@ -112,24 +113,16 @@ export default function EthosProfileSearch({ selectedProfile, onProfileSelect }:
     };
   }, []);
 
-  // The level colour for a score, as a design system token (used as an inline `color`).
-  const getScoreColor = (score: number) => {
-    if (score < 800) return "var(--ethos-level-untrusted)";
-    if (score < 1200) return "var(--ethos-level-questionable)";
-    if (score < 1600) return "var(--ethos-level-neutral)";
-    if (score < 2000) return "var(--ethos-level-reputable)";
-    if (score < 2400) return "var(--ethos-level-exemplary)";
-    return "var(--ethos-level-revered)";
-  };
-
-  const getScoreLabel = (score: number) => {
-    if (score < 800) return "Untrusted";
-    if (score < 1200) return "Questionable";
-    if (score < 1600) return "Neutral";
-    if (score < 2000) return "Reputable";
-    if (score < 2400) return "Exemplary";
-    return "Revered";
-  };
+  // A score and its level. The words stay in the text colour and the Ethos mark takes the level
+  // colour, as in the design system's avatar score: several level colours are too dim to read as
+  // small text on the dark surfaces.
+  const scoreLine = (score: number) => (
+    <div class="e-text sm">
+      {score}{" "}
+      <span class="ei ei-ethos-mark" style={{ color: scoreColor(score) }} aria-hidden="true"></span>{" "}
+      {scoreLabel(score)}
+    </div>
+  );
 
   return (
     <div class="relative">
@@ -153,9 +146,7 @@ export default function EthosProfileSearch({ selectedProfile, onProfileSelect }:
               <div class="min-w-0">
                 <div class="e-text md sans truncate">{selectedProfile?.value?.displayName || `@${selectedProfile?.value?.username}`}</div>
                 <div class="e-text sm muted truncate">@{selectedProfile?.value?.username}</div>
-                <div class="e-text sm" style={{ color: getScoreColor(selectedProfile?.value?.score || 0) }}>
-                  {selectedProfile?.value?.score} - {getScoreLabel(selectedProfile?.value?.score || 0)}
-                </div>
+                {scoreLine(selectedProfile?.value?.score || 0)}
               </div>
             </div>
             <button
@@ -219,9 +210,7 @@ export default function EthosProfileSearch({ selectedProfile, onProfileSelect }:
                   <div class="flex-1 min-w-0">
                     <div class="font-semibold truncate">{profile.displayName || `@${profile.username}`}</div>
                     <div class="e-text sm muted truncate">@{profile.username}</div>
-                    <div class="e-text sm" style={{ color: getScoreColor(profile.score) }}>
-                      {profile.score} - {getScoreLabel(profile.score)}
-                    </div>
+                    {scoreLine(profile.score)}
                   </div>
                 </button>
               ))}

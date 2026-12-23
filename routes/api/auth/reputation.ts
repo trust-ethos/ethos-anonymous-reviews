@@ -1,6 +1,7 @@
 import { Handlers } from "$fresh/server.ts";
 import { verifySecureSession, type SecureSession } from "../../../utils/security.ts";
 import { levelForScore, MIN_SCORE } from "../../../utils/reputation.ts";
+import { belowMinScoreReason } from "../../../utils/score_levels.ts";
 
 interface TwitterSession {
   user: {
@@ -134,7 +135,7 @@ export const handler: Handlers = {
           score,
           level: reputationLevel,
           canSubmit,
-          reason: canSubmit ? null : `Must be reputable to submit (score ≥ ${MIN_SCORE}). Your current score: ${score}`
+          reason: canSubmit ? null : belowMinScoreReason(score)
         }
       }), {
         headers: { 

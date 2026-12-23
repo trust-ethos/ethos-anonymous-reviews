@@ -1,6 +1,7 @@
 import { useSignal } from "@preact/signals";
 import { useEffect } from "preact/hooks";
 import EthosProfileSearch from "./EthosProfileSearch.tsx";
+import { MIN_SCORE_PHRASE } from "../utils/score_levels.ts";
 
 interface EthosProfile {
   id: number;
@@ -255,6 +256,10 @@ export default function ReviewForm() {
   // The form sits in an e-card, so its fields take the base surface to stand apart from it.
   const fieldSurface = "background: var(--ethos-bg-base)";
   const isSlashSuccess = submitSuccess.value?.message?.includes("Slash request");
+  // The submit button's label can be a full sentence: on a phone it wraps onto a second line and the
+  // button grows with it, instead of clipping at e-btn's fixed height.
+  const wrappingButton =
+    "height: auto; min-height: var(--ethos-size-control-lg); white-space: normal; padding-block: var(--ethos-space-1); line-height: var(--ethos-font-size-lg--line-height)";
 
   return (
     <form onSubmit={handleSubmit} class="space-y-6">
@@ -519,6 +524,7 @@ export default function ReviewForm() {
           !reputationData.value?.authenticated ||
           isSelfReview
         }
+        style={wrappingButton}
         class={`e-btn lg block ${
           isSelfReview ||
           (reputationData.value?.authenticated && !canSubmit) ||
@@ -534,7 +540,7 @@ export default function ReviewForm() {
           : !reputationData.value?.authenticated
           ? "Please login"
           : (reputationData.value?.authenticated && !canSubmit)
-          ? "Must be reputable to submit"
+          ? `Requires an ${MIN_SCORE_PHRASE}`
           : (sentiment.value === "slash" ? "Request slash" : "Submit anon review")
         }
       </button>
@@ -556,7 +562,7 @@ export default function ReviewForm() {
       {/* Demo Notice */}
       {!reputationData.value?.authenticated && (
         <div class="e-text sm faint text-center">
-          Connect with X to submit reviews. Must be reputable on Ethos to submit.
+          Connect with X to submit reviews. You need an {MIN_SCORE_PHRASE}.
         </div>
       )}
     </form>

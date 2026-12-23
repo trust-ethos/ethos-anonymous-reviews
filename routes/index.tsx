@@ -2,6 +2,7 @@ import { useSignal } from "@preact/signals";
 import ReviewForm from "../islands/ReviewForm.tsx";
 import AuthButton from "../islands/AuthButton.tsx";
 import KairosAgentSidebar from "../islands/KairosAgentSidebar.tsx";
+import { MIN_SCORE_PHRASE } from "../utils/score_levels.ts";
 
 export default function Home() {
   return (
@@ -47,10 +48,10 @@ export default function Home() {
 
           <h1 class="e-text h2 mt-4">Submit an anonymous review</h1>
           <p class="e-text md body mt-2">
-            Reputable or higher Ethos profiles can use this functionality to
-            write reviews without revealing their identity. This app does not
-            store any logs or information about who logs in or writes the
-            reviews.
+            Anyone with an {MIN_SCORE_PHRASE}{" "}
+            can use this functionality to write reviews without revealing their
+            identity. This app does not store any logs or information about who
+            logs in or writes the reviews.
           </p>
 
           <div class="mt-6">

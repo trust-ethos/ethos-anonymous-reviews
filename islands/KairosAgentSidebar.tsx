@@ -1,5 +1,6 @@
 import { useSignal } from "@preact/signals";
 import { useEffect } from "preact/hooks";
+import { scoreColor, scoreLabel } from "../utils/score_levels.ts";
 
 interface KairosStats {
   displayName: string;
@@ -88,23 +89,6 @@ export default function KairosAgentSidebar() {
     );
   }
 
-  // The level colour for a score, as a design system token (used as an inline `color`).
-  const getScoreColor = (score: number) => {
-    if (score >= 2000) return "var(--ethos-level-exemplary)";
-    if (score >= 1600) return "var(--ethos-level-reputable)";
-    if (score >= 1200) return "var(--ethos-level-neutral)";
-    if (score >= 800) return "var(--ethos-level-questionable)";
-    return "var(--ethos-level-untrusted)";
-  };
-
-  const getScoreLabel = (score: number) => {
-    if (score >= 2000) return "Exemplary";
-    if (score >= 1600) return "Reputable";
-    if (score >= 1200) return "Neutral";
-    if (score >= 800) return "Questionable";
-    return "Untrusted";
-  };
-
   return (
     <div class="e-card sm:p-6">
       <h3 class="e-text h4 mb-4">Leave me a review!</h3>
@@ -132,11 +116,19 @@ export default function KairosAgentSidebar() {
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4">
         <div class="e-stat" style={tileSurface}>
           <span class="label">Ethos Score</span>
-          <span class="value" style={{ color: getScoreColor(stats.value.score) }}>
-            {stats.value.score}
+          {/* The number and the level name stay in the text colour and the Ethos mark takes the level
+              colour: several level colours are too dim to read as text on the dark surfaces. */}
+          <span class="value">
+            {stats.value.score}{" "}
+            <span
+              class="ei ei-ethos-mark"
+              style={{ color: scoreColor(stats.value.score), fontSize: "var(--ethos-font-size-lg)" }}
+              aria-hidden="true"
+            >
+            </span>
           </span>
-          <span class="sub" style={{ color: getScoreColor(stats.value.score) }}>
-            {getScoreLabel(stats.value.score)}
+          <span class="sub" style="color: var(--ethos-text-body)">
+            {scoreLabel(stats.value.score)}
           </span>
         </div>
         

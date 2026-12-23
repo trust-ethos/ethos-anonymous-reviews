@@ -1,7 +1,10 @@
 // Server-side reputation gate for review and slash submissions.
-// The only place the 1600 threshold should live on the server.
+// The 1600 threshold itself lives in score_levels.ts, which the browser reads
+// too; server code keeps importing it from here.
 
-export const MIN_SCORE = 1600;
+import { MIN_SCORE } from "./score_levels.ts";
+
+export { MIN_SCORE };
 export const EXEMPLARY_SCORE = 2000;
 
 const ETHOS_USERS_BY_X_URL = "https://api.ethos.network/api/v2/users/by/x";
