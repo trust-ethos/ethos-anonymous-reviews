@@ -259,7 +259,7 @@ export default function ReviewForm() {
   // The submit button's label can be a full sentence: on a phone it wraps onto a second line and the
   // button grows with it, instead of clipping at e-btn's fixed height.
   const wrappingButton =
-    "height: auto; min-height: var(--ethos-size-control-lg); white-space: normal; padding-block: var(--ethos-space-2); line-height: var(--ethos-font-size-lg--line-height)";
+    "height: auto; min-height: var(--ethos-size-control-lg); white-space: normal; padding-block: var(--ethos-space-1); line-height: var(--ethos-font-size-lg--line-height)";
 
   return (
     <form onSubmit={handleSubmit} class="space-y-6">

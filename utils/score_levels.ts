@@ -52,6 +52,9 @@ export const MIN_SCORE_PHRASE = `Ethos score of ${MIN_SCORE} or higher (${
 // Why a signed-in person below the minimum cannot post. It leads with their
 // own score, because it is shown right under a button that states the rule.
 export function belowMinScoreReason(score: number): string {
+  if (typeof score !== "number" || !Number.isFinite(score)) {
+    return `You need an ${MIN_SCORE_PHRASE} to post here.`;
+  }
   const short = MIN_SCORE - score;
   return `Your score is ${score} (${scoreLabel(score)}), ${short} ${
     short === 1 ? "point" : "points"

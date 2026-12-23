@@ -104,4 +104,9 @@ Deno.test("the refusal reason keeps the person's score and the shared phrase", (
     belowMinScoreReason(1517),
     "Your score is 1517 (Known), 83 points short of the Ethos score of 1600 or higher (Established and up) needed to post here.",
   );
+  // An Ethos record without a usable score still gets a sentence, not "null".
+  assertEquals(
+    belowMinScoreReason(null as unknown as number),
+    "You need an Ethos score of 1600 or higher (Established and up) to post here.",
+  );
 });
