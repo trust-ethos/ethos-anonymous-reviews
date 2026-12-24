@@ -27,7 +27,33 @@ export const handler: Handlers = {
         });
       }
 
-      // 2. Parse request body
+      // 2. Get session from cookie, before the body is read: nothing below
+      // runs, and nothing is stored, for a request that is not signed in.
+      const cookies = req.headers.get("cookie") || "";
+      const sessionCookie = cookies.split(";").find(c => c.trim().startsWith("twitter_session="));
+      
+      if (!sessionCookie) {
+        console.log("❌ No session cookie found");
+        return new Response(JSON.stringify({ error: "Authentication required" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      const sessionValue = sessionCookie.split("=")[1];
+      const session = await verifySecureSession(sessionValue);
+      
+      if (!session) {
+        console.log("❌ Invalid session");
+        return new Response(JSON.stringify({ error: "Invalid session" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      console.log("✅ Session verified for anonymous user");
+
+      // 3. Parse request body
       let body: SubmitSlashRequest;
       try {
         body = await req.json();
@@ -66,7 +92,7 @@ export const handler: Handlers = {
         hasNonce: !!body.requestNonce
       });
 
-      // 3. Validate required fields
+      // 4. Validate required fields
       if (!body.profileId || !body.profileUsername || !body.title || !body.description || !body.csrfToken || !body.requestNonce) {
         return new Response(JSON.stringify({ error: "Missing required fields" }), {
           status: 400,
@@ -74,7 +100,7 @@ export const handler: Handlers = {
         });
       }
 
-      // 4. Validate CSRF token
+      // 5. Validate CSRF token
       if (!validateCSRFToken(body.csrfToken)) {
         console.log("❌ Invalid CSRF token");
         return new Response(JSON.stringify({ error: "Invalid CSRF token" }), {
@@ -83,46 +109,22 @@ export const handler: Handlers = {
         });
       }
 
-      // 5. Validate and consume nonce (prevent replay attacks)
-      if (!validateAndConsumeNonce(body.requestNonce)) {
-        console.log("❌ Invalid or reused nonce");
-        return new Response(JSON.stringify({ error: "Invalid or reused request" }), {
-          status: 400,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-
-      // 6. Get session from cookie
-      const cookies = req.headers.get("cookie") || "";
-      const sessionCookie = cookies.split(";").find(c => c.trim().startsWith("twitter_session="));
-      
-      if (!sessionCookie) {
-        console.log("❌ No session cookie found");
-        return new Response(JSON.stringify({ error: "Authentication required" }), {
-          status: 401,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-
-      const sessionValue = sessionCookie.split("=")[1];
-      const session = await verifySecureSession(sessionValue);
-      
-      if (!session) {
-        console.log("❌ Invalid session");
-        return new Response(JSON.stringify({ error: "Invalid session" }), {
-          status: 401,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-
-      console.log("✅ Session verified for anonymous user");
-
-      // 7. Rate limiting (per user)
+      // 6. Rate limiting (per user)
       const rateLimitKey = `slash_${session.user.id}`;
       if (!checkRateLimit(rateLimitKey, 3, 3600000)) { // 3 slash requests per hour
         console.log("❌ Rate limit exceeded for anonymous user");
         return new Response(JSON.stringify({ error: "Rate limit exceeded. Please wait before submitting another slash request." }), {
           status: 429,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      // 7. Validate and consume nonce (prevent replay attacks). After the
+      // limit, so a rate-limited request leaves its nonce unused.
+      if (!validateAndConsumeNonce(body.requestNonce)) {
+        console.log("❌ Invalid or reused nonce");
+        return new Response(JSON.stringify({ error: "Invalid or reused request" }), {
+          status: 400,
           headers: { "Content-Type": "application/json" },
         });
       }

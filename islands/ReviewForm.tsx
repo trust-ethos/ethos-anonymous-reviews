@@ -39,6 +39,9 @@ export default function ReviewForm() {
   const reviewDescription = useSignal("");
   const sentiment = useSignal<"negative" | "neutral" | "positive" | "slash" | "">("");
   const isSubmitting = useSignal(false);
+  // Why the last attempt was not sent, when it is something the person can
+  // put right themselves. The form keeps what they typed.
+  const submitNotice = useSignal<"signed-out" | "wait" | null>(null);
   const reputationData = useSignal<ReputationData | null>(null);
   const isLoadingReputation = useSignal(true);
   const kairosScore = useSignal<number>(0);
@@ -127,12 +130,21 @@ export default function ReviewForm() {
     }
 
     isSubmitting.value = true;
+    submitNotice.value = null;
     
     try {
       console.log("Getting CSRF token...");
       
       // Get CSRF token first
       const csrfResponse = await fetch("/api/auth/csrf");
+      if (csrfResponse.status === 401) {
+        submitNotice.value = "signed-out";
+        return;
+      }
+      if (csrfResponse.status === 429) {
+        submitNotice.value = "wait";
+        return;
+      }
       if (!csrfResponse.ok) {
         throw new Error("Failed to get CSRF token");
       }
@@ -165,6 +177,11 @@ export default function ReviewForm() {
         });
 
         const result = await response.json();
+
+        if (response.status === 401) {
+          submitNotice.value = "signed-out";
+          return;
+        }
 
         if (response.ok) {
           console.log("✅ Slash request submitted:", result);
@@ -212,6 +229,11 @@ export default function ReviewForm() {
       });
 
       const result = await response.json();
+
+      if (response.status === 401) {
+        submitNotice.value = "signed-out";
+        return;
+      }
 
       if (response.ok) {
         console.log("✅ Review confirmed on blockchain:", result);
@@ -510,6 +532,27 @@ export default function ReviewForm() {
           Please be thoughtful about what you write. Including evidence is always wise, especially when anonymous. Messages of hate or violence may be removed from the Ethos.network website per our <a href="https://ethos.network/terms" target="_blank" rel="noopener noreferrer" class="e-link">Terms of Service</a>.
         </div>
       </div>
+
+      {/* Why the last attempt was not sent. Sign-in opens in a new tab so this page, and what was typed, stays. */}
+      {submitNotice.value && (
+        <div class="e-alert warning" role="alert">
+          <span class="ic"></span>
+          {submitNotice.value === "signed-out" ? (
+            <div>
+              <b>Your sign-in has expired.</b>{" "}
+              <a href="/auth/twitter" target="_blank" rel="noopener" class="e-link">
+                Sign in with X again
+              </a>{" "}
+              in a new tab, then come back and submit. What you typed is still here.
+            </div>
+          ) : (
+            <div>
+              <b>Too many attempts.</b>{" "}
+              Wait a few minutes, then submit again. What you typed is still here.
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Submit Button */}
       <button
