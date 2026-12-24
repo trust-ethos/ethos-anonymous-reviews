@@ -35,7 +35,13 @@ Deno.test("the sign-in callback answers 500 with a plain message when SESSION_SE
     const response = await get(
       new Request(
         "http://localhost:8000/auth/twitter/callback?code=test-code&state=abc",
-        { headers: { cookie: "twitter_oauth_state=abc" } },
+        {
+          headers: {
+            cookie: `twitter_oauth_state=abc; twitter_oauth_verifier=${
+              "v".repeat(43)
+            }`,
+          },
+        },
       ),
     );
     const body = await response.text();

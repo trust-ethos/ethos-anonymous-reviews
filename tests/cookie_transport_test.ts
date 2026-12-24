@@ -71,7 +71,11 @@ async function finishSignIn(origin: string): Promise<Response> {
   const { handler } = await import("../routes/auth/twitter/callback.ts");
   return await (handler as { GET: Get }).GET(
     new Request(`${origin}/auth/twitter/callback?code=test-code&state=abc`, {
-      headers: { cookie: "twitter_oauth_state=abc" },
+      headers: {
+        cookie: `twitter_oauth_state=abc; twitter_oauth_verifier=${
+          "v".repeat(43)
+        }`,
+      },
     }),
   );
 }
