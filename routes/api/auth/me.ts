@@ -1,64 +1,46 @@
 import { Handlers } from "$fresh/server.ts";
+import { safeErrorCode, verifySecureSession } from "../../../utils/security.ts";
 
-interface TwitterUser {
-  id: string;
-  name: string;
-  username: string;
-  profileImageUrl?: string;
-}
+const SESSION_COOKIE = "twitter_session=";
 
-interface TwitterSession {
-  user: TwitterUser;
-  expiresAt: number;
+// Every refusal is this one answer: no cookie, a cookie nobody signed, an
+// altered one and an expired one cannot be told apart from outside.
+function notAuthenticated(): Response {
+  return new Response(JSON.stringify({ authenticated: false }), {
+    status: 401,
+    headers: { "Content-Type": "application/json" },
+  });
 }
 
 export const handler: Handlers = {
-  GET(req) {
-    console.log("🔍 Checking authentication status...");
-    
+  async GET(req) {
     try {
-      // Get session cookie
       const cookies = req.headers.get("cookie") || "";
-      console.log("🍪 Cookies received:", cookies ? "present" : "none");
-      
-      const sessionCookie = cookies.split(";").find(c => c.trim().startsWith("twitter_session="));
-      
+      const sessionCookie = cookies.split(";")
+        .map((c) => c.trim())
+        .find((c) => c.startsWith(SESSION_COOKIE));
       if (!sessionCookie) {
-        console.log("❌ No session cookie found");
-        return new Response(JSON.stringify({ authenticated: false }), {
-          status: 401,
-          headers: { "Content-Type": "application/json" },
-        });
+        return notAuthenticated();
       }
 
-      console.log("🍪 Session cookie found, parsing...");
-      const sessionData = sessionCookie.split("=")[1];
-      const session: TwitterSession = JSON.parse(atob(sessionData));
-
-      console.log("✅ Session parsed:", { expiresAt: new Date(session.expiresAt) });
-
-      // Check if session is expired
-      if (Date.now() > session.expiresAt) {
-        console.log("❌ Session expired");
-        return new Response(JSON.stringify({ authenticated: false, expired: true }), {
-          status: 401,
-          headers: { "Content-Type": "application/json" },
-        });
+      // Only a session this server signed counts as signed in: the signature
+      // covers the user and the expiry, so neither can be made up or edited.
+      const session = await verifySecureSession(
+        sessionCookie.slice(SESSION_COOKIE.length),
+      );
+      if (!session) {
+        return notAuthenticated();
       }
 
-      console.log("✅ User authenticated");
-      return new Response(JSON.stringify({ 
-        authenticated: true, 
-        user: session.user 
-      }), {
-        headers: { "Content-Type": "application/json" },
-      });
+      // The user only: the nonce, signature and expiry stay on the server.
+      return new Response(
+        JSON.stringify({ authenticated: true, user: session.user }),
+        { headers: { "Content-Type": "application/json" } },
+      );
     } catch (error) {
-      console.error("❌ Auth check error:", error);
-      return new Response(JSON.stringify({ authenticated: false, error: "Invalid session" }), {
-        status: 401,
-        headers: { "Content-Type": "application/json" },
-      });
+      // The error is never logged or answered, only a code from a known list.
+      console.error("❌ Auth check error:", { code: safeErrorCode(error) });
+      return notAuthenticated();
     }
   },
-}; 
+};

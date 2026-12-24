@@ -8,8 +8,6 @@ import * as $_middleware from "./routes/_middleware.ts";
 import * as $api_auth_csrf from "./routes/api/auth/csrf.ts";
 import * as $api_auth_me from "./routes/api/auth/me.ts";
 import * as $api_auth_reputation from "./routes/api/auth/reputation.ts";
-import * as $api_debug_reputation from "./routes/api/debug/reputation.ts";
-import * as $api_debug_x_account_resolution from "./routes/api/debug/x-account-resolution.ts";
 import * as $api_joke from "./routes/api/joke.ts";
 import * as $api_kairos_stats from "./routes/api/kairos-stats.ts";
 import * as $api_reviews_submit from "./routes/api/reviews/submit.ts";
@@ -34,9 +32,6 @@ const manifest = {
     "./routes/api/auth/csrf.ts": $api_auth_csrf,
     "./routes/api/auth/me.ts": $api_auth_me,
     "./routes/api/auth/reputation.ts": $api_auth_reputation,
-    "./routes/api/debug/reputation.ts": $api_debug_reputation,
-    "./routes/api/debug/x-account-resolution.ts":
-      $api_debug_x_account_resolution,
     "./routes/api/joke.ts": $api_joke,
     "./routes/api/kairos-stats.ts": $api_kairos_stats,
     "./routes/api/reviews/submit.ts": $api_reviews_submit,
