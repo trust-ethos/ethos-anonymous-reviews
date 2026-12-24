@@ -178,7 +178,8 @@ export async function verifySecureSession(
 
     return session;
   } catch (error) {
-    console.log("❌ Session parsing error:", error);
+    // Never the error itself: JSON.parse quotes the cookie's text in it.
+    console.log("❌ Session parsing error:", { code: safeErrorCode(error) });
     return null;
   }
 }
