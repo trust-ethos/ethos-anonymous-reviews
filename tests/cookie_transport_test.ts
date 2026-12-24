@@ -1,7 +1,9 @@
 // Session cookies and transport: the sign-in cookies carry Secure whenever the
 // request came over HTTPS (and not on local http://, where a Secure cookie
 // would never come back), the signed session no longer holds the X access
-// token, and every response tells the browser to use HTTPS only (HSTS).
+// token, and every response tells the browser to use HTTPS only (HSTS), not to
+// show the app in another site's frame, not to guess content types and to
+// send other sites the origin only as referrer.
 //
 // Runs under a bare `deno test` with no permissions: the environment and the
 // two calls to the X API are replaced for the length of a test.
@@ -154,30 +156,153 @@ Deno.test("the session does not hold the X access token", async () => {
   });
 });
 
-Deno.test("the middleware adds the HSTS header to every response", async () => {
-  const request = new Request("https://anon.ethos.network/");
-  const responses = [
-    new Response("<h1>page</h1>", { headers: { "content-type": "text/html" } }),
-    Response.json({ authenticated: false }, { status: 401 }),
-    new Response(null, { status: 302, headers: { Location: "/" } }),
-    new Response("Not found", { status: 404 }),
-    // Headers that cannot be changed in place: the response is copied.
-    Response.redirect("https://anon.ethos.network/", 307),
-  ];
+const HSTS = "max-age=31536000";
 
-  for (const inner of responses) {
-    const response = await middleware(request, {
-      next: () => Promise.resolve(inner),
-    });
+/** What the middleware adds when the route set no value of its own. */
+const DEFAULTS: Record<string, string> = {
+  "content-security-policy": "frame-ancestors 'none'",
+  "x-frame-options": "DENY",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+};
+
+/** Values a route might set for itself; each differs from the default. */
+const ROUTE_VALUES: Record<string, string> = {
+  "content-security-policy": "default-src 'self'; frame-ancestors 'self'",
+  "x-frame-options": "SAMEORIGIN",
+  // nosniff is the only real value: a made-up one shows it is left alone.
+  "x-content-type-options": "set-by-the-route",
+  "referrer-policy": "no-referrer",
+};
+
+const COOKIES = ["a=1; Path=/; HttpOnly", "b=2; Path=/; Secure"];
+
+/**
+ * Makes a response's headers refuse changes, as those of Response.redirect()
+ * and of a passed-through fetch() do, so the middleware has to copy it.
+ */
+function readOnly(response: Response): Response {
+  const refuse = () => {
+    throw new TypeError("headers are immutable");
+  };
+  response.headers.set = refuse;
+  response.headers.append = refuse;
+  response.headers.delete = refuse;
+  return response;
+}
+
+function throughMiddleware(inner: Response): Promise<Response> {
+  return middleware(new Request("https://anon.ethos.network/"), {
+    next: () => Promise.resolve(inner),
+  });
+}
+
+Deno.test("the middleware adds the security headers to every response", async () => {
+  // Each is built twice: once to send through, once to compare against.
+  const responses: Array<() => Response> = [
+    () =>
+      new Response("<h1>page</h1>", {
+        headers: { "content-type": "text/html" },
+      }),
+    () => Response.json({ authenticated: false }, { status: 401 }),
+    () => {
+      const headers = new Headers({ Location: "/" });
+      for (const cookie of COOKIES) headers.append("Set-Cookie", cookie);
+      return new Response(null, { status: 302, headers });
+    },
+    () => new Response("Not found", { status: 404 }),
+    // Headers that cannot be changed in place: the response is copied.
+    () => Response.redirect("https://anon.ethos.network/", 307),
+  ];
+  // The first four again with read-only headers, so the copied path is also
+  // checked with a body and cookies, which Response.redirect() cannot carry.
+  const cases = [
+    ...responses.map((make) => ({ make, copied: false })),
+    ...responses.slice(0, 4).map((make) => ({
+      make: () => readOnly(make()),
+      copied: true,
+    })),
+  ];
+  cases[4].copied = true;
+
+  for (const { make, copied } of cases) {
+    const expected = make();
+    const inner = make();
+    const response = await throughMiddleware(inner);
+    const where = `${expected.status} ${copied ? "copied" : "in place"}`;
+
+    assertEquals(response !== inner, copied, `${where}: which path ran`);
     assertEquals(
       response.headers.get("strict-transport-security"),
-      "max-age=31536000",
+      HSTS,
+      where,
     );
-    assertEquals(response.status, inner.status, "the status is kept");
+    for (const [name, value] of Object.entries(DEFAULTS)) {
+      assertEquals(response.headers.get(name), value, `${where}: ${name}`);
+    }
+
+    assertEquals(response.status, expected.status, `${where}: status`);
+    for (const name of ["location", "content-type"]) {
+      assertEquals(
+        response.headers.get(name),
+        expected.headers.get(name),
+        `${where}: ${name}`,
+      );
+    }
     assertEquals(
-      response.headers.get("location"),
-      inner.headers.get("location"),
-      "other headers are kept",
+      response.headers.getSetCookie(),
+      expected.headers.getSetCookie(),
+      `${where}: cookies`,
     );
+    assertEquals(
+      await response.text(),
+      await expected.text(),
+      `${where}: body`,
+    );
+  }
+});
+
+Deno.test("the middleware keeps a security header the route set itself", async () => {
+  for (const copied of [false, true]) {
+    // Each of the four on its own, then all four at once.
+    const sets = [
+      ...Object.keys(ROUTE_VALUES).map((name) => [name]),
+      Object.keys(ROUTE_VALUES),
+    ];
+    for (const names of sets) {
+      const headers = new Headers({ Location: "/next" });
+      for (const cookie of COOKIES) headers.append("Set-Cookie", cookie);
+      for (const name of names) headers.set(name, ROUTE_VALUES[name]);
+      const inner = new Response("body", { status: 303, headers });
+      const response = await throughMiddleware(
+        copied ? readOnly(inner) : inner,
+      );
+      const where = `${names.join(", ")} ${copied ? "copied" : "in place"}`;
+
+      assertEquals(response !== inner, copied, `${where}: which path ran`);
+      for (const name of Object.keys(DEFAULTS)) {
+        assertEquals(
+          response.headers.get(name),
+          names.includes(name) ? ROUTE_VALUES[name] : DEFAULTS[name],
+          `${where}: ${name}`,
+        );
+      }
+      assertEquals(response.headers.get("strict-transport-security"), HSTS);
+      assertEquals(response.status, 303, `${where}: status`);
+      assertEquals(response.headers.get("location"), "/next", where);
+      assertEquals(response.headers.getSetCookie(), COOKIES, where);
+      assertEquals(await response.text(), "body", `${where}: body`);
+    }
+  }
+});
+
+Deno.test("the middleware sets HSTS over a value the route set", async () => {
+  // Unchanged: unlike the other four, HSTS is never left to the route.
+  for (const copied of [false, true]) {
+    const inner = new Response("body", {
+      headers: { "Strict-Transport-Security": "max-age=0" },
+    });
+    const response = await throughMiddleware(copied ? readOnly(inner) : inner);
+    assertEquals(response.headers.get("strict-transport-security"), HSTS);
   }
 });
