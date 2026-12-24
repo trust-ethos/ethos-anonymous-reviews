@@ -41,6 +41,16 @@ export const handler: Handlers = {
       return new Response("Invalid OAuth callback", { status: 400 });
     }
 
+    // The PKCE verifier /auth/twitter made for this sign-in: 32 random bytes
+    // as 43 base64url characters. Missing or malformed gets the same 400,
+    // before any call to X. Never log its value.
+    const verifierCookie = cookies.split(";").map(c => c.trim()).find(c => c.startsWith("twitter_oauth_verifier="));
+    const codeVerifier = verifierCookie?.slice("twitter_oauth_verifier=".length) ?? "";
+    if (!/^[A-Za-z0-9_-]{43}$/.test(codeVerifier)) {
+      console.error("❌ Invalid OAuth callback:", { code: !!code, stateMatches, verifierValid: false });
+      return new Response("Invalid OAuth callback", { status: 400 });
+    }
+
     try {
       console.log("🔄 Exchanging code for token...");
       
@@ -55,7 +65,7 @@ export const handler: Handlers = {
           grant_type: "authorization_code",
           code,
           redirect_uri: REDIRECT_URI,
-          code_verifier: "challenge",
+          code_verifier: codeVerifier,
         }),
       });
 
@@ -123,13 +133,15 @@ export const handler: Handlers = {
 
       const sessionCookie = `twitter_session=${secureSessionData}; Path=/; ${cookieFlags}; Max-Age=${tokenData.expires_in}`;
       const clearStateCookie = `twitter_oauth_state=; Path=/; ${cookieFlags}; Max-Age=0`;
+      const clearVerifierCookie = `twitter_oauth_verifier=; Path=/; ${cookieFlags}; Max-Age=0`;
       
-      console.log("🍪 Cookies prepared:", { sessionSet: true, stateCleared: true, maxAge: tokenData.expires_in });
+      console.log("🍪 Cookies prepared:", { sessionSet: true, stateCleared: true, verifierCleared: true, maxAge: tokenData.expires_in });
 
       const headers = new Headers();
       headers.set("Location", "/");
       headers.append("Set-Cookie", sessionCookie);
       headers.append("Set-Cookie", clearStateCookie); // Clear state cookie
+      headers.append("Set-Cookie", clearVerifierCookie); // Clear PKCE verifier cookie
 
       const response = new Response(null, {
         status: 302,
