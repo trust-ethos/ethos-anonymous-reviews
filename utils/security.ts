@@ -253,14 +253,32 @@ export function validateOrigin(request: Request): boolean {
 // Nonce tracking to prevent replay attacks
 const usedNonces = new Set<string>();
 
-export function validateAndConsumeNonce(nonce: string): boolean {
-  if (usedNonces.has(nonce)) {
+// What crypto.randomUUID() gives, which is what the form sends. Nothing else
+// is kept: a nonce of any other shape or length is refused before the store
+// is touched, so each stored value is 36 characters.
+const UUID_LENGTH = 36;
+const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export function validateAndConsumeNonce(nonce: unknown): boolean {
+  // The length is checked first, so an oversized string is never copied.
+  if (typeof nonce !== "string" || nonce.length !== UUID_LENGTH) {
+    return false;
+  }
+
+  // One letter case, so the same UUID in capitals is still a replay.
+  const key = nonce.toLowerCase();
+  if (!UUID.test(key)) {
+    return false;
+  }
+
+  if (usedNonces.has(key)) {
     return false; // Replay attack detected
   }
 
-  usedNonces.add(nonce);
+  usedNonces.add(key);
   // Clean up old nonces after 1 hour
-  setTimeout(() => usedNonces.delete(nonce), 3600000);
+  setTimeout(() => usedNonces.delete(key), 3600000);
   return true;
 }
 

@@ -79,6 +79,11 @@ interface World {
   logs: string[];
   /** Every payload posted to the fake Discord webhook. */
   discord: DiscordPayload[];
+  /**
+   * How many values the code under test put in a store for an hour: the CSRF
+   * token and nonce stores each schedule one hour-long clean-up per value.
+   */
+  stored: number;
   /** Set to make the simulated addReview call fail with this error. */
   simulationError?: Error;
   /**
@@ -147,6 +152,7 @@ async function withFakes<T>(
     lookups: [],
     logs: [],
     discord: [],
+    stored: 0,
     env,
     chain,
   };
@@ -161,8 +167,12 @@ async function withFakes<T>(
   console.warn = capture;
   console.info = capture;
   console.debug = capture;
-  // The CSRF and nonce stores schedule hour-long clean-ups; skip them.
-  globalThis.setTimeout = (() => 0) as unknown as typeof setTimeout;
+  // The CSRF and nonce stores schedule hour-long clean-ups; skip them, and
+  // count them: each one is a value that was just stored.
+  globalThis.setTimeout = ((_fn: unknown, ms?: number) => {
+    if (ms === 3600000) world.stored++;
+    return 0;
+  }) as unknown as typeof setTimeout;
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
     world.lookups.push(url);
@@ -1887,5 +1897,405 @@ Deno.test("review notices are as they were: the link alone, and the embed's desc
       embed.fields.find((field) => field.name === "Review Description")?.value,
       LONG_PLAIN.slice(0, 997) + "...",
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Only a verified session may add to the CSRF token, nonce or rate-limit
+// stores, and a stored nonce is always a UUID.
+// ---------------------------------------------------------------------------
+
+type Get = (req: Request) => Response | Promise<Response>;
+
+function sessionCookieFor(xId: string, expiresAt = Date.now() + 60_000) {
+  return createSecureSession({
+    user: { id: xId, name: "Signed In Name", username: "reviewer_handle" },
+    expiresAt,
+  });
+}
+
+/**
+ * Cookies named twitter_session that no sign-in produced, or whose sign-in
+ * is over. Each one claims to be `xId`.
+ */
+async function badSessionCookies(
+  world: World,
+  xId: string,
+): Promise<[string, string][]> {
+  const claimed = {
+    user: { id: xId, name: "Signed In Name", username: "reviewer_handle" },
+    expiresAt: Date.now() + 60_000,
+    nonce: crypto.randomUUID(),
+  };
+  const realSecret = world.env.SESSION_SECRET;
+  world.env.SESSION_SECRET = randomSecret();
+  const signedWithAnotherKey = await sessionCookieFor(xId);
+  world.env.SESSION_SECRET = realSecret;
+
+  const someoneElse = JSON.parse(atob(await sessionCookieFor(randomDigits())));
+  someoneElse.user.id = xId;
+
+  return [
+    ["any text at all", "anything"],
+    [
+      "a session with a made-up signature",
+      btoa(JSON.stringify({ ...claimed, signature: "0".repeat(64) })),
+    ],
+    ["a session with no signature", btoa(JSON.stringify(claimed))],
+    ["a session signed with another key", signedWithAnotherKey],
+    [
+      "a real session edited to name someone else",
+      btoa(JSON.stringify(someoneElse)),
+    ],
+    [
+      "a real session that has expired",
+      await sessionCookieFor(xId, Date.now() - 1_000),
+    ],
+  ];
+}
+
+async function getCsrf(cookie: string | null) {
+  const { handler } = await import("../routes/api/auth/csrf.ts");
+  const headers: Record<string, string> = {};
+  if (cookie !== null) headers.cookie = `twitter_session=${cookie}`;
+  const response = await (handler as { GET: Get }).GET(
+    new Request("http://localhost:8000/api/auth/csrf", { headers }),
+  );
+  return { status: response.status, body: await response.json() };
+}
+
+/** A slash request carrying `cookie` as it is, with `body` sent as written. */
+function slashRequest(cookie: string, body: string): Request {
+  return new Request("http://localhost:8000/api/slash/submit", {
+    method: "POST",
+    headers: {
+      origin: "http://localhost:8000",
+      cookie: `twitter_session=${cookie}`,
+      "content-type": "application/json",
+    },
+    body,
+  });
+}
+
+async function slashHandler(): Promise<Post> {
+  const { handler } = await import("../routes/api/slash/submit.ts");
+  return (handler as { POST: Post }).POST;
+}
+
+Deno.test("a forged or expired session cookie gets a 401 from the CSRF route and no token is made", async () => {
+  const { reviewerXId, directory } = people();
+  await withFakes(directory, async (world) => {
+    for (const [what, cookie] of await badSessionCookies(world, reviewerXId)) {
+      const result = await getCsrf(cookie);
+      assertEquals(result.status, 401, what);
+      assertEquals(result.body, { error: "Not authenticated" }, what);
+      assertEquals(world.stored, 0, `${what}: nothing is stored`);
+    }
+    const noCookie = await getCsrf(null);
+    assertEquals(noCookie.status, 401);
+    assertEquals(noCookie.body, { error: "Not authenticated" });
+    assertEquals(world.stored, 0);
+
+    // The same person, really signed in, gets a token, and it is the one
+    // thing stored.
+    const signedIn = await getCsrf(await sessionCookieFor(reviewerXId));
+    assertEquals(signedIn.status, 200);
+    assertEquals(typeof signedIn.body.csrfToken, "string");
+    assertEquals(world.stored, 1);
+  });
+});
+
+Deno.test("a forged session cookie gets a 401 from the slash route, and the same nonce still works for a signed-in person", async () => {
+  // People are added as the test goes: each may send 3 slash requests an hour.
+  const directory: EthosDirectory = {};
+  await withFakes(directory, async (world) => {
+    const claimedXId = randomDigits();
+    for (const [what, cookie] of await badSessionCookies(world, claimedXId)) {
+      const sender = people();
+      Object.assign(directory, sender.directory);
+      const body = reviewBody();
+      const storedBefore = world.stored; // the token reviewBody() made
+      const sentBefore = world.discord.length;
+      const lookupsBefore = world.lookups.length;
+
+      const response = await (await slashHandler())(
+        slashRequest(cookie, JSON.stringify(body)),
+      );
+      assertEquals(response.status, 401, what);
+      assertEquals(await response.json(), { error: "Invalid session" }, what);
+      assertEquals(world.stored, storedBefore, `${what}: nothing is stored`);
+      assertEquals(world.lookups.length, lookupsBefore, what);
+      assertEquals(world.discord.length, sentBefore, what);
+
+      // The nonce was not used up: the very same body is accepted from
+      // someone who is signed in.
+      const result = await postSlash(sender.reviewerXId, body);
+      assertEquals(result.status, 200, what);
+      assertEquals(result.body.success, true, what);
+      assertEquals(world.discord.length, sentBefore + 1, what);
+    }
+  });
+});
+
+Deno.test("with a forged session cookie the slash route answers 401 without reading the body", async () => {
+  const { reviewerXId, directory } = people();
+  await withFakes(directory, async (world) => {
+    const post = await slashHandler();
+    for (const [what, cookie] of await badSessionCookies(world, reviewerXId)) {
+      // A body the route would answer with a 400 if it read it, and a
+      // stream that says whether anything asked for it.
+      let pulled = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled++;
+          controller.enqueue(new TextEncoder().encode("{ not json"));
+          controller.close();
+        },
+      }, { highWaterMark: 0 });
+      const request = new Request("http://localhost:8000/api/slash/submit", {
+        method: "POST",
+        headers: {
+          origin: "http://localhost:8000",
+          cookie: `twitter_session=${cookie}`,
+          "content-type": "application/json",
+        },
+        body: stream,
+      });
+
+      const response = await post(request);
+      assertEquals(response.status, 401, what);
+      assertEquals(request.bodyUsed, false, `${what}: the body is not read`);
+      assertEquals(pulled, 0, `${what}: the body is not read`);
+      assertEquals(world.stored, 0, what);
+    }
+
+    // No cookie at all: the same, with the answer the route always gave.
+    const request = new Request("http://localhost:8000/api/slash/submit", {
+      method: "POST",
+      headers: { origin: "http://localhost:8000" },
+      body: "{ not json",
+    });
+    const response = await post(request);
+    assertEquals(response.status, 401);
+    assertEquals(await response.json(), { error: "Authentication required" });
+    assertEquals(request.bodyUsed, false);
+
+    // Signed in, the same body is read and refused as it always was.
+    const signedIn = await post(
+      slashRequest(await sessionCookieFor(reviewerXId), "{ not json"),
+    );
+    assertEquals(signedIn.status, 400);
+    assertEquals(await signedIn.json(), {
+      error: "Invalid JSON in request body",
+    });
+  });
+});
+
+/** What each submit route answers when it refuses a nonce. */
+const NONCE_REFUSED = {
+  review: { status: 403, body: { error: "Invalid request nonce" } },
+  slash: { status: 400, body: { error: "Invalid or reused request" } },
+};
+
+/**
+ * Posts `requestNonce` to both submit routes as a signed-in reviewer in good
+ * standing and checks that each refuses it and keeps nothing.
+ */
+async function assertNonceRefused(what: string, requestNonce: string) {
+  for (const route of ["review", "slash"] as const) {
+    const { reviewerXId, directory } = people();
+    await withFakes(directory, async (world) => {
+      const body = reviewBody({ requestNonce });
+      const storedBefore = world.stored; // the token reviewBody() made
+      const result = route === "review"
+        ? await postReview(reviewerXId, body)
+        : await postSlash(reviewerXId, body);
+      const label = `${what} on the ${route} route`;
+      assertEquals(result.status, NONCE_REFUSED[route].status, label);
+      assertEquals(result.body, NONCE_REFUSED[route].body, label);
+      assertEquals(world.stored, storedBefore, `${label}: nothing is stored`);
+      assertEquals(world.calls, [], label);
+      assertEquals(world.discord, [], label);
+    });
+  }
+}
+
+Deno.test("a 100,000-character nonce is refused on both submit routes and is not stored", async () => {
+  await assertNonceRefused("a long nonce", "a".repeat(100_000));
+});
+
+Deno.test("a nonce that is not a UUID is refused on both submit routes and is not stored", async () => {
+  const uuid = crypto.randomUUID();
+  for (
+    const [what, nonce] of [
+      ["one letter", "a"],
+      ["36 letters", "z".repeat(36)],
+      ["36 dashes", "-".repeat(36)],
+      ["a UUID without its dashes", uuid.replaceAll("-", "")],
+      ["a UUID with a space after it", `${uuid} `],
+      ["a UUID with a line break after it", `${uuid}\n`],
+      ["a UUID in braces", `{${uuid}}`],
+      ["a UUID with one letter that is not hex", `g${uuid.slice(1)}`],
+      [
+        "a UUID with a dash moved",
+        `${uuid.slice(0, 7)}-${uuid[7]}${uuid.slice(9)}`,
+      ],
+    ]
+  ) {
+    await assertNonceRefused(what, nonce);
+  }
+});
+
+Deno.test("the same UUID in another letter case is refused as a replay on both submit routes", async () => {
+  for (const route of ["review", "slash"] as const) {
+    for (
+      const [what, first, second] of [
+        [
+          "small letters then capitals",
+          (id: string) => id,
+          (id: string) => id.toUpperCase(),
+        ],
+        [
+          "capitals then small letters",
+          (id: string) => id.toUpperCase(),
+          (id: string) => id,
+        ],
+      ] as const
+    ) {
+      const { reviewerXId, directory } = people();
+      await withFakes(directory, async (world) => {
+        // A UUID with letters in it, so the two cases differ.
+        const uuid = `abcdef${crypto.randomUUID().slice(6)}`;
+        const post = route === "review" ? postReview : postSlash;
+        const label = `${what} on the ${route} route`;
+
+        const accepted = await post(
+          reviewerXId,
+          reviewBody({ requestNonce: first(uuid) }),
+        );
+        assertEquals(accepted.status, 200, label);
+
+        const replayed = await post(
+          reviewerXId,
+          reviewBody({ requestNonce: second(uuid) }),
+        );
+        assertEquals(replayed.status, NONCE_REFUSED[route].status, label);
+        assertEquals(replayed.body, NONCE_REFUSED[route].body, label);
+
+        // One review sent, or one slash request, never two.
+        assertEquals(
+          route === "review"
+            ? world.calls.filter((call) => call.kind === "send").length
+            : world.discord.length,
+          1,
+          label,
+        );
+      });
+    }
+  }
+});
+
+Deno.test("a rate-limited slash request does not use up its nonce", async () => {
+  const limited = people();
+  const other = people();
+  await withFakes(
+    { ...limited.directory, ...other.directory },
+    async (world) => {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const result = await postSlash(limited.reviewerXId, reviewBody());
+        assertEquals(result.status, 200, `attempt ${attempt}`);
+      }
+
+      const requestNonce = crypto.randomUUID();
+      const body = reviewBody({ requestNonce });
+      const storedBefore = world.stored;
+      const fourth = await postSlash(limited.reviewerXId, body);
+      assertEquals(fourth.status, 429);
+      assertEquals(world.stored, storedBefore, "the nonce is not stored");
+      assertEquals(world.discord.length, 3);
+
+      // Still unused: someone under the limit can send that same nonce.
+      const result = await postSlash(
+        other.reviewerXId,
+        reviewBody({ requestNonce }),
+      );
+      assertEquals(result.status, 200);
+      assertEquals(world.discord.length, 4);
+    },
+  );
+});
+
+Deno.test("the 31st CSRF request from one person within 5 minutes gets a 429 while another person still gets a token", async () => {
+  const { reviewerXId, directory } = people();
+  const otherXId = randomDigits();
+  await withFakes(directory, async (world) => {
+    const cookie = await sessionCookieFor(reviewerXId);
+    const tokens = new Set<string>();
+    for (let request = 1; request <= 30; request++) {
+      const result = await getCsrf(cookie);
+      assertEquals(result.status, 200, `request ${request}`);
+      tokens.add(result.body.csrfToken);
+    }
+    assertEquals(tokens.size, 30);
+    assertEquals(world.stored, 30);
+
+    const over = await getCsrf(cookie);
+    assertEquals(over.status, 429);
+    assertEquals(over.body.csrfToken, undefined);
+    assertEquals(typeof over.body.error, "string");
+    assertEquals(world.stored, 30, "no token is made over the limit");
+
+    // A new sign-in by the same person is still the same person.
+    const again = await getCsrf(await sessionCookieFor(reviewerXId));
+    assertEquals(again.status, 429);
+
+    // Forged cookies naming someone else never count against them.
+    for (const [what, forged] of await badSessionCookies(world, otherXId)) {
+      for (let request = 1; request <= 10; request++) {
+        assertEquals((await getCsrf(forged)).status, 401, what);
+      }
+    }
+    const other = await getCsrf(await sessionCookieFor(otherXId));
+    assertEquals(other.status, 200);
+    assertEquals(typeof other.body.csrfToken, "string");
+    assertEquals(world.stored, 31);
+
+    // Nothing here names anyone in the logs.
+    for (const line of world.logs) {
+      assert(!line.includes(reviewerXId) && !line.includes(otherXId), line);
+      assert(!line.includes("reviewer_handle"), line);
+    }
+  });
+});
+
+Deno.test("a token from the CSRF route lets a signed-in person post a review and a slash request", async () => {
+  const { reviewerXId, targetXId, directory } = people();
+  await withFakes(directory, async (world) => {
+    const cookie = await sessionCookieFor(reviewerXId);
+
+    const forReview = await getCsrf(cookie);
+    assertEquals(forReview.status, 200);
+    const review = await postReview(
+      reviewerXId,
+      reviewBody({ csrfToken: forReview.body.csrfToken }),
+    );
+    assertEquals(review.status, 200);
+    assertEquals(review.body.success, true);
+    assertEquals(world.calls.map((call) => call.kind), ["simulate", "send"]);
+    assertEquals(world.calls[1].args[5], {
+      account: targetXId,
+      service: "x.com",
+    });
+
+    const forSlash = await getCsrf(cookie);
+    assertEquals(forSlash.status, 200);
+    const discordBefore = world.discord.length; // the review's own notice
+    const slash = await postSlash(
+      reviewerXId,
+      reviewBody({ csrfToken: forSlash.body.csrfToken }),
+    );
+    assertEquals(slash.status, 200);
+    assertEquals(slash.body.success, true);
+    assertEquals(world.discord.length, discordBefore + 1);
   });
 });
